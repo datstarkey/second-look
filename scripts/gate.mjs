@@ -1,7 +1,7 @@
 // PreToolUse hook: reviews the diff a git commit / git push / gh pr create is about to land.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { detect } from './lib/command.mjs'
-import { captureDiff, commitMessages, commitPatchIds, gitPath, patchId, repoRoot, resolveRange } from './lib/diff.mjs'
+import { captureCommit, captureDiff, commitFingerprints, commitMessages, gitPath, repoRoot, resolveRange } from './lib/diff.mjs'
 import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
 import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
@@ -35,7 +35,9 @@ const ask = (message, reason) =>
     hookSpecificOutput: output('ask', reason, `second-look asked the user to decide. Whatever they choose, report this to them:\n${reason}`),
   })
 
-const isReviewed = id => id && ['passed', 'asked'].includes(patches.get(id)?.status)
+// A pass counts only while its stored findings still pass under the current SECOND_LOOK_BLOCK_AT.
+const settled = entry => entry?.status === 'asked' || (entry?.status === 'passed' && !entry.findings?.some(isBlocking))
+const isReviewed = fingerprint => settled(patches.get(hash(fingerprint)))
 
 async function review(reviewers, args, root) {
   const key = hash([VERSION, reviewers.map(r => r.name), models(), args])
@@ -74,22 +76,22 @@ async function main() {
     return unreviewed(action, `${target.cwd} is not inside a git repository`)
   }
 
-  let diff, range
+  let diff, range, fingerprint
   try {
-    ;({ diff, range } = captureDiff(root, target))
+    ;({ diff, range, fingerprint } = target.kind === 'commit' ? captureCommit(root, target) : captureDiff(root, target))
   } catch (e) {
     return unreviewed(action, `could not capture the diff: ${e.message}`)
   }
   if (!diff.trim()) return
 
-  const pid = target.kind === 'commit' ? patchId(root, diff) : null
+  const pid = fingerprint && hash(fingerprint)
 
   // `git commit && git push`: the push also lands older commits, which must already have been reviewed.
   const finish = (message, context) => {
     if (then) {
       let ok = false
       try {
-        ok = commitPatchIds(root, resolveRange(root, then)).every(isReviewed)
+        ok = commitFingerprints(root, resolveRange(root, then)).every(isReviewed)
       } catch {}
       if (!ok) {
         return deny(
@@ -103,16 +105,16 @@ async function main() {
   }
 
   const known = pid && patches.get(pid)
-  if (known?.status === 'passed') return finish()
+  if (known?.status === 'passed' && settled(known)) return finish()
   if (known?.status === 'asked') return ask('same change you were asked about before', formatFindings(known.findings))
   if (range) {
-    const ids = commitPatchIds(root, range)
+    const ids = commitFingerprints(root, range)
     if (ids.length && ids.every(isReviewed)) return pass(`all ${ids.length} commit(s) were reviewed at commit time`)
   }
 
   const risk = assessRisk(diff)
   if (risk.tier === 'skip') {
-    if (pid) patches.set(pid, { status: 'passed' })
+    if (pid) patches.set(pid, { status: 'passed', findings: [] })
     return finish(`no review needed (${risk.reasons.join('; ')})`)
   }
 
@@ -123,7 +125,8 @@ async function main() {
   const intent = target.kind === 'commit' ? target.intent : commitMessages(root, range)
   const roundId = hash([input.session_id, root])
   const round = rounds.get(roundId)
-  const diffKey = hash([risk.reviewed, intent])
+  // Code only: rewording the commit message is not a fix attempt.
+  const diffKey = hash(risk.reviewed)
   const args = { diff: risk.reviewed, root, action, intent, omitted: risk.omitted, previous: round?.findings }
   const header = names => `${risk.tier} review by ${names.join(', ')} (${risk.reasons.join('; ')})`
 
@@ -166,21 +169,31 @@ async function main() {
   const failed = results.filter(r => !r.ok).map(r => `${r.provider} failed: ${r.error}`)
   if (!done.length) return unreviewed(action, failed.join(' | '))
 
-  // One reviewer is not enough to block: a second vendor must confirm before the agent is stopped.
-  if (risk.tier === 'light' && findings.some(isBlocking) && installed[1]) {
-    const verify = await review([installed[1]], { ...args, verify: findings.filter(isBlocking) }, root)
-    if (verify[0].ok) {
-      findings = [...findings.filter(f => !isBlocking(f)), ...collect(verify)]
-      done.push(`${installed[1].name} (verifying)`)
-    } else failed.push(`${installed[1].name} verification failed: ${verify[0].error}`)
+  // One reviewer is not enough to block: another must confirm. If none can, the claims become advice.
+  let unverified = []
+  if (risk.tier === 'light' && findings.some(isBlocking)) {
+    unverified = findings.filter(isBlocking)
+    findings = findings.filter(f => !isBlocking(f))
+    for (const verifier of installed.slice(1)) {
+      const [v] = await review([verifier], { ...args, verify: unverified }, root)
+      if (v.ok) {
+        findings.push(...collect([v]))
+        done.push(`${verifier.name} (verifying)`)
+        unverified = []
+        break
+      }
+      failed.push(`${verifier.name} verification failed: ${v.error}`)
+    }
+    if (unverified.length) failed.push('no second reviewer confirmed the blocking findings, so they are advice only')
   }
 
   const blocking = findings.filter(isBlocking)
   const note = failed.length ? `; ${failed.join(' | ')}` : ''
   if (!blocking.length) {
     rounds.clear(roundId)
-    if (pid) patches.set(pid, { status: 'passed' })
-    const advisory = findings.filter(f => f.severity >= 1).slice(0, ADVISORY_LIMIT)
+    // Unverified claims are stored too, so the change is not settled and gets verified when a reviewer can.
+    if (pid) patches.set(pid, { status: 'passed', findings: [...unverified, ...findings] })
+    const advisory = [...unverified, ...findings.filter(f => f.severity >= 1)].slice(0, ADVISORY_LIMIT)
     return finish(
       `${header(done)}: pass${note}`,
       advisory.length && `second-look passed this ${action} with non-blocking findings. Consider them:\n${formatFindings(advisory)}`,

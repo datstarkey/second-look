@@ -63,12 +63,30 @@ const PROVIDERS = {
     bin: 'gemini',
     args: () => ['--approval-mode', 'default', '--output-format', 'text', ...modelArgs('--model', 'gemini'), '-p', INSTRUCTION],
   },
-  // Antigravity replaces Gemini CLI for accounts that get UNSUPPORTED_CLIENT.
+  // Antigravity replaces Gemini CLI for accounts that get UNSUPPORTED_CLIENT. It ignores piped stdin in -p mode,
+  // and stream-json mode auto-approves every tool, so the deny rules are what keep it read-only.
+  // agy has no rule for search_web; it stays available, as Gemini CLI's search does.
   agy: {
     bin: 'agy',
-    args: () => ['--output-format', 'text', '--disable-slash-commands', ...modelArgs('--model', 'gemini'), '-p', INSTRUCTION],
+    args: () => [
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+      '--disable-slash-commands',
+      '--json-schema', SCHEMA_ARG,
+      '--settings', AGY_SETTINGS,
+      ...modelArgs('--model', 'gemini'),
+    ],
+    input: prompt => `${JSON.stringify({ event: 'user', message: { content: `${INSTRUCTION}\n\n${prompt}` } })}\n`,
+    output: stdout => {
+      const line = stdout.split('\n').find(l => l.startsWith('{"event":"result"'))
+      if (!line) throw new Error('no result event')
+      const { result } = JSON.parse(line)
+      if (result.status !== 'SUCCESS' || result.finished_reason) throw new Error(result.error || result.finished_reason || result.status)
+      return result.structured_output ? JSON.stringify(result.structured_output) : result.response
+    },
   },
 }
+const AGY_SETTINGS = JSON.stringify({ permissions: { allow: ['read_file(*)'], deny: ['write_file(*)', 'command(*)', 'mcp(*)'] } })
 
 function locate(bin) {
   const r = spawnSync(WIN ? 'where' : 'which', [bin], { encoding: 'utf8' })
@@ -127,10 +145,12 @@ function run(path, args, { input, cwd, timeoutMs }) {
 }
 
 const isNum = (v, lo, hi) => typeof v === 'number' && v >= lo && v <= hi
+const { properties: TOP } = JSON.parse(SCHEMA)
+const onlyKeys = (o, allowed) => Object.keys(o).every(k => k in allowed)
 
 function validFinding(f) {
   return (
-    f && typeof f.title === 'string' && typeof f.body === 'string' && typeof f.failure_scenario === 'string' &&
+    f && typeof f === 'object' && onlyKeys(f, TOP.findings.items.properties) && typeof f.title === 'string' && typeof f.body === 'string' && typeof f.failure_scenario === 'string' &&
     CATEGORIES.includes(f.category) && Number.isInteger(f.severity) && isNum(f.severity, 0, 3) &&
     isNum(f.confidence, 0, 1) && (f.file === null || typeof f.file === 'string') &&
     (f.line === null || Number.isInteger(f.line))
@@ -143,9 +163,11 @@ export function parseReview(text) {
   // claude -p --output-format json wraps the answer in a result envelope.
   if (data.type === 'result') data = data.structured_output ?? parseReview(data.result ?? '')
   if (!Array.isArray(data.findings)) throw new Error('response has no findings array')
+  if (typeof data.summary !== 'string') throw new Error('response has no summary')
+  if (!onlyKeys(data, TOP)) throw new Error(`response has keys outside the schema: ${Object.keys(data).join(', ')}`)
   const bad = data.findings.findIndex(f => !validFinding(f))
   if (bad !== -1) throw new Error(`finding ${bad} does not match the schema: ${JSON.stringify(data.findings[bad]).slice(0, 200)}`)
-  return { findings: data.findings, summary: String(data.summary ?? '') }
+  return { findings: data.findings, summary: data.summary }
 }
 
 async function reviewOne({ name, path }, prompt, cwd, timeoutMs) {
@@ -153,11 +175,11 @@ async function reviewOne({ name, path }, prompt, cwd, timeoutMs) {
   const outFile = join(tmp, 'out.json')
   try {
     const provider = PROVIDERS[name]
-    const r = await run(path, provider.args(outFile), { input: prompt, cwd, timeoutMs })
+    const r = await run(path, provider.args(outFile), { input: provider.input?.(prompt) ?? prompt, cwd, timeoutMs })
     const tail = (r.stderr || r.stdout).trim().slice(-600)
     if (r.timedOut) return { provider: name, ok: false, error: `timed out after ${timeoutMs / 1000}s` }
     if (r.code !== 0) return { provider: name, ok: false, error: `exit ${r.code}: ${tail}` }
-    const text = provider.outFile && existsSync(outFile) ? readFileSync(outFile, 'utf8') : r.stdout
+    const text = provider.outFile && existsSync(outFile) ? readFileSync(outFile, 'utf8') : provider.output?.(r.stdout) ?? r.stdout
     return { provider: name, ok: true, ...parseReview(text) }
   } catch (e) {
     return { provider: name, ok: false, error: `unusable output: ${e.message}` }

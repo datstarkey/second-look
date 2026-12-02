@@ -34,7 +34,7 @@ export const cache = store('reviews')
 export const rounds = store('rounds')
 
 /**
- * Patch ids of changes already dealt with: { status: 'passed' } or { status: 'asked', findings }.
+ * Changes already dealt with, keyed by a hash of their tree fingerprint: { status: 'passed' | 'asked', findings }.
  * 'asked' means the user was shown the findings and chose; a commit that exists was approved.
  */
 export const patches = store('patches')

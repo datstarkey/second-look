@@ -8,14 +8,14 @@ Claude Code plugin. A PreToolUse hook sends the diff of `git commit`, `git push`
 - `scripts/gate.mjs`: hook orchestration. It runs parse, capture, dedupe, triage, review, verify and decide.
 - `scripts/review.mjs`: CLI behind `skills/review/SKILL.md`. It prints a markdown report.
 - `scripts/lib/command.mjs`: shell tokenizer and command classifier. It returns the gated target, a chain error, or null.
-- `scripts/lib/diff.mjs`: everything that shells out to git: diff capture per scope, base/head range resolution, patch ids and commit messages.
+- `scripts/lib/diff.mjs`: everything that shells out to git: diff capture per scope, commit capture on a copied index, base/head range resolution, commit fingerprints and commit messages.
 - `scripts/lib/risk.mjs`: deterministic triage (`skip`, `light` or `full`). It also builds the code-only patch that reviewers see.
 - `scripts/lib/prompt.mjs`: the reviewer prompt.
 - `scripts/lib/review.mjs`: the provider table, process spawning, output validation and the blocking rule (`isBlocking`).
 - `scripts/lib/state.mjs`: JSON stores under `CLAUDE_PLUGIN_DATA`:
   - `reviews/`: the cache.
   - `rounds/`: blocked-round state per session and repository.
-  - `patches/`: patch ids already passed or put to the user.
+  - `patches/`: commit fingerprints already passed or put to the user.
 - `schema/findings.schema.json`: the single findings contract. It is passed to `claude --json-schema` and `codex --output-schema`, quoted in the prompt, and enforced again by `parseReview` for reviewers without schema support.
 
 ## Invariants
@@ -29,19 +29,26 @@ Each of these exists because breaking it caused, or would cause, a real failure:
   - Claude needs `--tools Read,Grep,Glob` together with `--restricted --strict-mcp-config --disable-slash-commands`. `--allowedTools` alone only pre-approves tools; it restricts nothing. The child would then inherit the user's Bash allow rules, and an injected diff could run commands.
   - Codex runs under `--sandbox read-only --ephemeral`.
   - Gemini runs under `--approval-mode default`.
+  - Antigravity (`agy`) ignores piped stdin in `-p` mode, so it takes the prompt as one `stream-json` event. In that mode it approves every tool by itself, so `--settings` must deny `write_file`, `command` and `mcp`. Those are the only valid deny actions besides `read_file`: agy silently ignores unknown ones, including `*`. Tested: with the deny rules, writes, commands and subagent writes are refused. `search_web` cannot be denied.
   - Never add `--yolo`, `--dangerously-skip-permissions` or similar flags.
 - **Reviewers run with `SECOND_LOOK=off`**, so they can never re-enter this hook.
 - **Off-schema output is an incomplete review, not a clean one.** `parseReview` validates every field and throws. A single malformed finding once crashed formatting, after the result had already been cached as a pass.
 - **The diff reaches reviewers over stdin only,** inside delimiter tags carrying a fresh random nonce. A static `END DIFF` marker can be forged by a diff line.
-- **The reviewed diff must be the landed diff.** Commands that run other steps before the gated one are denied with instructions to split them. Pathspecs, `-a`, `--amend`, pushes of other refs and `--base` all change the scope; see `toTarget` and `resolveRange`.
-- **Retries cannot game the round cap.** An unchanged diff (`diffKey`) returns the stored verdict without advancing the round counter.
+- **The reviewed diff must be the landed diff.**
+  - A command may hold one gated action, plus one push directly after a commit. Other steps before it, or further gated actions after it, are denied with instructions to split them.
+  - The tokenizer drops redirections and `#` comments; otherwise `2>&1` became a pathspec and emptied the diff.
+  - A commit is captured by `captureCommit`, which replays the staging steps on a copy of the index: `git add` from the same command, `-a`, `--include` and pathspecs, run with raw pathspecs from the command's directory so pathspec magic still works.
+  - Pushes of other refs and `--base` change the range; see `resolveRange`.
+- **Commit identity is exact content:** the parent tree and the new tree. `git patch-id` ignores whitespace, so a pass could carry over to a Python change with different indentation. A stored pass keeps its findings and counts only while none of them would block under the current policy.
+- **Retries cannot game the round cap.** An unchanged reviewed diff (`diffKey`, code only, not the commit message) returns the stored verdict without advancing the round counter.
 - **The agent must not reach the bypass.**
   - The `second-look-allow` path appears only in `systemMessage`, never in text the agent sees.
   - Any tool call that references the file is denied.
   - The file is checked and consumed only when a block is about to happen.
   - Resolve it with `git rev-parse --git-path`, because `.git` is a file in linked worktrees.
 - **The cache key covers everything that shapes the result:** plugin version, reviewer names, models and the full prompt arguments. The block threshold is not part of it, because the decision is recomputed from cached findings.
-- **One vendor never blocks alone in the light tier.** A second vendor must confirm the findings through the `verify` prompt.
+- **One reviewer never blocks alone in the light tier.** The next installed reviewers are tried in turn to confirm the findings through the `verify` prompt. If none succeeds, the findings are advice only, and they are stored with the pass so the change is checked again later.
+- **Off-schema means incomplete:** `parseReview` also rejects a missing `summary` and keys outside the schema.
 - **Windows matters.** npm installs CLIs as `.cmd` shims, which run only through a shell and use `quoteWin`. Native `.exe` binaries are spawned directly. Arguments passed through cmd must be a single line; this is why the schema is minified as `SCHEMA_ARG`.
 
 ## Changing the prompt or the rules

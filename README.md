@@ -2,7 +2,7 @@
 
 Adversarial code review for Claude Code. Before Claude runs `git commit`, `git push` or `gh pr create`, other models review the diff and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings.
 
-Reviewers run in parallel: **Codex** (`codex exec`, read-only sandbox), **Gemini** (`gemini`, or Antigravity `agy` when Gemini CLI is not installed) and **Claude** (headless `claude -p` on Opus, restricted to read-only tools). Missing CLIs are skipped. The Gemini and Antigravity paths are untested.
+Reviewers run in parallel: **Codex** (`codex exec`, read-only sandbox), **Gemini** (`gemini`, or Antigravity `agy` when Gemini CLI is not installed) and **Claude** (headless `claude -p` on Opus, restricted to read-only tools). Missing CLIs are skipped. The Gemini CLI path is untested.
 
 ## Install
 
@@ -17,6 +17,7 @@ Install and sign in to the reviewer CLIs you want:
 |----------|---------|
 | Codex | `npm i -g @openai/codex`, then `codex login` |
 | Gemini | `npm i -g @google/gemini-cli`, then sign in, or set `GEMINI_API_KEY`. Personal Google accounts now get `UNSUPPORTED_CLIENT`; use a Workspace account with a Gemini Code Assist or Developer Program plan, an API key, or [Antigravity](https://antigravity.google/docs/cli/getting-started) (`agy`) |
+| Antigravity | Install `agy` and sign in. If Gemini CLI is also installed but cannot sign in, set `SECOND_LOOK_PROVIDERS=codex,agy,claude`, because `gemini` is tried before `agy` |
 | Claude | Already there: it is Claude Code |
 
 Requires Node.js 18 or later and git.
@@ -24,18 +25,19 @@ Requires Node.js 18 or later and git.
 ## How the gate works
 
 1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `git commit`, `git push` and `gh pr create`, including through `cd`, `git -C`, env-var prefixes, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes such as `git commit-graph`, quoted text and heredoc bodies.
-2. **Insist on a reviewable command.** If anything other than `cd` or `git add/status/diff/log` runs before the commit in the same command (`bun run gen && git commit`), the gate asks Claude to run those steps first. Otherwise the reviewed diff would not be the one that lands.
+2. **Insist on a reviewable command.** Redirections (`2>&1`, `> log`) and `#` comments are ignored. The gate asks Claude to split the command when:
+   - anything other than `cd` or `git add/status/diff/log` runs before the commit (`bun run gen && git commit`);
+   - a second commit, push or pull request follows the first, except one push directly after a commit;
+   - a push names several branches, or uses `--all` or `--mirror`.
+
+   Otherwise the reviewed diff would not be the one that lands.
 3. **Capture exactly what lands.**
-   - Commit: the staged diff.
-     - `-a` uses all tracked changes.
-     - A preceding `git add` uses all changes, including untracked files.
-     - Pathspecs use only those paths.
-     - `--amend` diffs against `HEAD~1`.
-   - Push: the pushed ref against the remote branch it updates, then its upstream, then the remote default branch. `--delete`, `--tags` and `--dry-run` are not reviewed.
+   - Commit: the gate copies the index, replays on the copy any `git add` from the same command, plus `-a`, `--include` or the commit's pathspecs, and diffs the result. That is exactly what the commit records; the real index is not touched. `--amend` diffs against `HEAD~1`.
+   - Push: the pushed ref against the remote branch it updates, then its upstream, then the remote default branch. `--delete`, `--dry-run` and `git push --tags` with no branch are not reviewed.
    - PR: the branch against `--base`, or the remote default branch.
 4. **Triage**, deterministically and with no model call:
    - **skip:** only styles, docs, assets or lockfiles changed. No review, so a CSS tweak costs nothing. Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) are never skipped.
-   - **light:** ordinary code. The first available reviewer checks it. If it would block, a second reviewer from a different vendor must confirm the findings first.
+   - **light:** ordinary code. The first available reviewer checks it. If it would block, the next installed reviewer must confirm the findings first. If none can, the findings are passed on as advice and do not block.
    - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files, or more than 300 changed code lines. Every reviewer checks it in parallel.
    - Skip-class files that ride along with code are left out of what reviewers see, and are listed as omitted.
 5. **Review.** Every finding must name a concrete failure scenario. It also carries a category (`correctness`, `security`, `data-loss`, `concurrency`, `other`), a severity from `0` nit to `3` critical, and a confidence.
@@ -47,11 +49,13 @@ Requires Node.js 18 or later and git.
 7. **Re-review.** The next attempt is reviewed against the previous findings: reviewers check whether each is fixed, and raise new findings on untouched lines only at severity 3. Retrying an unchanged diff returns the same verdict without a new review or a new round.
 8. **Hand over.** After `SECOND_LOOK_MAX_ROUNDS` blocked rounds, the gate stops blocking and asks you, through Claude Code's permission prompt with the findings attached.
 
-A commit that passed review, or that you approved, is remembered by its patch id. A later `git push` or `gh pr create` that lands only such commits is not reviewed again. `git commit && git push` in one command is allowed only when the push would land nothing unreviewed.
+A commit that passed review, or that you approved, is remembered by its exact content: the tree ids before and after it. A later `git push` or `gh pr create` that lands only such commits is not reviewed again. A remembered pass is dropped if its findings would block under the current `SECOND_LOOK_BLOCK_AT`, or if its blocking findings were never confirmed. `git commit && git push` in one command is allowed only when the push would land nothing unreviewed.
 
 The gate fails open. A missing CLI, a timeout, unusable output or a hook error never blocks your work. You see a `second-look: NOT reviewed` message, and Claude is told to say so.
 
 ### It is a quality gate, not a security boundary
+
+Reviewers can read the repository. Codex runs in a read-only sandbox without network access, and Claude has only file-reading tools. Antigravity runs with rules that deny file writes, shell commands and MCP, but it can still use web search, which has no deny rule; Gemini CLI can also search. Antigravity also saves each conversation, including the diff, under `~/.gemini/antigravity-cli/conversations`.
 
 It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
 
@@ -74,7 +78,7 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `SECOND_LOOK` | on | `off` disables the gate |
-| `SECOND_LOOK_PROVIDERS` | `codex,gemini,claude` | Reviewer order. The light tier uses the first available reviewer, and the next one verifies its findings |
+| `SECOND_LOOK_PROVIDERS` | `codex,gemini,claude` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings. `gemini` falls back to `agy`; name `agy` to use it directly |
 | `SECOND_LOOK_BLOCK_AT` | `2` | `3` blocks on critical findings only |
 | `SECOND_LOOK_MAX_ROUNDS` | `3` | Blocked rounds before the gate asks you instead |
 | `SECOND_LOOK_TIMEOUT` | `240` | Seconds per reviewer |

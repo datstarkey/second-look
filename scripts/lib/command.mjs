@@ -45,6 +45,15 @@ function split(line, ps) {
         heredocs.push(m[2])
         i += m[0].length - 1
       }
+    } else if (c === '#' && !inWord) {
+      while (i + 1 < line.length && line[i + 1] !== '\n') i++
+    } else if (c === '>' || c === '<' || (c === '&' && line[i + 1] === '>')) {
+      // A redirection is not an argument: drop an fd prefix such as the `2` of `2>&1`, and the target.
+      if (/^(\d+|\*)$/.test(word)) {
+        word = ''
+        inWord = false
+      } else endWord()
+      i = skipRedirect(line, i)
     } else if (c === '\n' && heredocs.length) {
       endCmd()
       // Skip each pending heredoc body: its lines are data, not commands.
@@ -67,6 +76,25 @@ function split(line, ps) {
   }
   endCmd()
   return cmds
+}
+
+/** Index of the last character of a redirection and its target: `> out.log`, `2>&1`, `&>> log`, `< in`. */
+function skipRedirect(line, i) {
+  let j = i
+  while ('<>&|'.includes(line[j + 1] || ' ')) j++
+  if (line[j] === '&' && /[\d-]/.test(line[j + 1] || ' ')) {
+    while (/[\d-]/.test(line[j + 1] || ' ')) j++
+    return j
+  }
+  while (line[j + 1] === ' ' || line[j + 1] === '\t') j++
+  let quote = null
+  for (; j + 1 < line.length; j++) {
+    const d = line[j + 1]
+    if (quote) quote = d === quote ? null : quote
+    else if (d === '"' || d === "'") quote = d
+    else if (/\s/.test(d) || SEPARATORS.includes(d)) break
+  }
+  return j
 }
 
 function normalize(argv) {
@@ -152,20 +180,28 @@ function parseCommitArgs(args, o) {
 
 const PUSH_VALUE_OPTS = new Set(['--repo', '--receive-pack', '--exec', '--push-option', '-o'])
 
+const ONE_REF = 'Push one branch per command, for example `git push origin <branch>`, so second-look can review what it lands.'
+
+/** @returns {null} when nothing to review, `{ error }`, or the range to review. */
 function parsePush(args) {
   const positional = []
+  let tags = false
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
     if (a === '--') {
       positional.push(...args.slice(i + 1))
       break
     }
-    if (/^(--delete|--tags|--dry-run|--prune)$/.test(a) || /^-[a-zA-Z]*[dn]/.test(a)) return null
+    if (/^(--delete|--dry-run)$/.test(a) || /^-[a-zA-Z]*[dn]/.test(a)) return null
+    if (/^(--all|--mirror|--branches)$/.test(a)) return { error: ONE_REF }
+    if (a === '--tags') tags = true
     if (PUSH_VALUE_OPTS.has(a)) i++
     else if (!a.startsWith('-')) positional.push(a)
   }
-  const [remote, refspec] = positional
-  if (!refspec) return { preferUpstream: true }
+  const [remote, refspec, ...more] = positional
+  if (more.length) return { error: ONE_REF }
+  // `git push --tags` with no refspec pushes only tags.
+  if (!refspec) return tags ? null : { preferUpstream: true }
   const [src, dst = src] = refspec.replace(/^\+/, '').split(':')
   if (!src) return null // `git push origin :branch` deletes
   const branch = dst.replace(/^refs\/heads\//, '')
@@ -198,54 +234,70 @@ function classify(argv) {
   if (sub === 'commit') return { kind: 'commit', dir, opts: parseCommit(args) }
   if (sub === 'push') {
     const push = parsePush(args)
+    if (push?.error) return { kind: 'invalid', error: push.error }
     return push ? { kind: 'publish', action: 'push', dir, ...push } : { kind: 'prep' }
   }
-  if (PREP_GIT.has(sub)) return { kind: 'prep', add: sub === 'add' }
+  if (PREP_GIT.has(sub)) return { kind: 'prep', dir, add: sub === 'add' && ['add', ...args] }
   return { kind: 'other' }
 }
 
-function toTarget(c, cwd, added) {
+/** steps: the `git add` runs before the commit, replayed on a copy of the index to get what lands. */
+function toTarget(c, cwd, steps) {
   if (c.kind === 'publish') {
     return { kind: 'publish', action: c.action, cwd, scope: 'branch', head: c.head, remoteBase: c.remoteBase, base: c.base, preferUpstream: c.preferUpstream }
   }
   const { all, amend, include, paths, messages } = c.opts
-  const against = amend ? 'HEAD~1' : 'HEAD'
-  const base = { kind: 'commit', action: 'commit', cwd, against, intent: messages.join('\n\n') }
-  if (paths.length && !include) return { ...base, scope: 'paths', paths: paths.map(p => resolvePath(cwd, p)) }
-  if (added) return { ...base, scope: 'uncommitted', untracked: true }
-  if (all || include) return { ...base, scope: 'uncommitted', untracked: false }
-  return { ...base, scope: 'staged' }
+  const target = { kind: 'commit', action: 'commit', cwd, scope: 'index', against: amend ? 'HEAD~1' : 'HEAD', intent: messages.join('\n\n') }
+  // `git commit -- <paths>` (--only) commits HEAD plus those paths, ignoring anything else staged.
+  if (paths.length && !include) return { ...target, steps: [{ reset: true }, { cwd, args: ['add', '--', ...paths] }] }
+  return {
+    ...target,
+    steps: [...steps, ...(paths.length ? [{ cwd, args: ['add', '--', ...paths] }] : []), ...(all ? [{ cwd, args: ['add', '-u'] }] : [])],
+  }
 }
+
+const actionName = c => (c.kind === 'commit' ? 'commit' : c.action)
 
 /**
  * @returns {null | { error: string } | { target: object, then?: object }}
- * `then` is a publish step chained after a commit (`git commit && git push`).
+ * `then` is a publish step chained directly after a commit (`git commit && git push`).
  */
 export function detect(command, { cwd, ps }) {
   let dir = cwd
-  let added = false
+  const steps = []
   let before = null
+  let after = null
   let target = null
+  let then = null
   for (const argv of commands(command, ps)) {
     const c = classify(argv)
+    if (c.kind === 'invalid') return { error: c.error }
+    const at = c.dir ? resolvePath(dir, c.dir) : dir
     if (target) {
-      if (c.kind === 'publish' && target.kind === 'commit') return { target, then: toTarget(c, c.dir ? resolvePath(dir, c.dir) : dir) }
+      if (c.kind === 'prep' && !c.add) continue
+      if (c.kind === 'publish' && target.kind === 'commit' && !then && !after) then = toTarget(c, at)
+      else if (c.kind === 'commit' || c.kind === 'publish') {
+        return {
+          error:
+            `This command runs \`${argv.join(' ')}\` after the ${actionName(target)}${after ? ` and \`${after}\`` : ''}. second-look reviews ` +
+            `one commit, push or pull request per command. Run them as separate commands.`,
+        }
+      } else after ??= argv.join(' ')
       continue
     }
     if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, c.dir) : dir
-    else if (c.kind === 'prep') added ||= c.add
+    else if (c.kind === 'prep') c.add && steps.push({ cwd: at, args: c.add })
     else if (c.kind === 'other') before ??= argv.join(' ')
     else {
       if (before) {
         return {
           error:
-            `This command runs \`${before}\` before the ${c.kind === 'commit' ? 'commit' : c.action}, so second-look ` +
-            `cannot see what will actually land. Run the earlier steps first, then run the ${c.kind === 'commit' ? 'commit' : c.action} ` +
-            `on its own (\`cd\` and \`git add\` may precede it).`,
+            `This command runs \`${before}\` before the ${actionName(c)}, so second-look cannot see what will actually land. ` +
+            `Run the earlier steps first, then run the ${actionName(c)} on its own (\`cd\` and \`git add\` may precede it).`,
         }
       }
-      target = toTarget(c, c.dir ? resolvePath(dir, c.dir) : dir, added)
+      target = toTarget(c, at, steps)
     }
   }
-  return target && { target }
+  return target && { target, ...(then && { then }) }
 }
