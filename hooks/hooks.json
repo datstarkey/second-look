@@ -1,0 +1,17 @@
+{
+  "description": "Adversarial review of the diff before git commit, git push and gh pr create",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/gate.mjs\"",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}

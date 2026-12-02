@@ -1,0 +1,8 @@
+{
+  "name": "second-look",
+  "version": "0.1.0",
+  "description": "Risk-triaged adversarial code review by Claude, Codex and Gemini, gating git commit, git push and gh pr create.",
+  "author": { "name": "datstarkey" },
+  "repository": "https://github.com/datstarkey/second-look",
+  "license": "MIT"
+}
