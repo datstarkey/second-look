@@ -1,8 +1,8 @@
 # second-look
 
-Adversarial code review for Claude Code. Before Claude runs `git commit`, `git push` or `gh pr create`, the diff goes to other models told to assume it is broken. Blocking findings stop the command and go back to Claude to fix.
+Adversarial code review for Claude Code. Before Claude runs `git commit`, `git push` or `gh pr create`, other models review the diff and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings.
 
-Reviewers run in parallel: **Claude** (headless `claude -p`, Opus by default), **Codex** (`codex exec`, read-only sandbox) and **Gemini** (`gemini`, or Antigravity `agy` when Gemini CLI is not installed). Missing CLIs are skipped.
+Reviewers run in parallel: **Codex** (`codex exec`, read-only sandbox), **Gemini** (`gemini`, or Antigravity `agy` when Gemini CLI is not installed) and **Claude** (headless `claude -p` on Opus, restricted to read-only tools). Missing CLIs are skipped. The Gemini and Antigravity paths are untested.
 
 ## Install
 
@@ -15,30 +15,45 @@ Install and sign in to the reviewer CLIs you want:
 
 | Reviewer | Install |
 |----------|---------|
-| Claude | Already there: it is Claude Code |
 | Codex | `npm i -g @openai/codex`, then `codex login` |
-| Gemini | `npm i -g @google/gemini-cli`, then run `gemini` once to sign in. If your account returns `UNSUPPORTED_CLIENT`, install [Antigravity](https://antigravity.google/docs/cli/getting-started) (`agy`) instead |
+| Gemini | `npm i -g @google/gemini-cli`, then sign in, or set `GEMINI_API_KEY`. Personal Google accounts now get `UNSUPPORTED_CLIENT`; use a Workspace account with a Gemini Code Assist or Developer Program plan, an API key, or [Antigravity](https://antigravity.google/docs/cli/getting-started) (`agy`) |
+| Claude | Already there: it is Claude Code |
 
 Requires Node.js 18 or later and git.
 
 ## How the gate works
 
-1. **Detect.** A `PreToolUse` hook on Bash and PowerShell matches `git commit`, `git push` and `gh pr create`, including inside chains such as `git add -A && git commit`.
-2. **Capture.** It captures exactly what the command will land:
-   - Commit: the staged diff. With `-a`, or a `git add` earlier in the chain, it uses all uncommitted changes plus untracked files. With `--amend`, it diffs against `HEAD~1`.
-   - Push: the branch against its upstream, or against the remote default branch if there is no upstream.
-   - PR: the branch against `--base`, or against the remote default branch.
-3. **Triage.** A risk score with no model call decides how much review the diff gets:
-   - **skip**: only docs, styles, assets or lockfiles changed. No review, so a CSS tweak costs nothing.
-   - **light**: ordinary code changes. Reviewed by the first available reviewer.
-   - **full**: sensitive paths (auth, crypto, payments, migrations, SQL, CI workflows, Dockerfiles, env files, dependency manifests), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted files, or more than 300 changed code lines. Reviewed by every reviewer in parallel.
-4. **Review.** Each reviewer returns JSON findings with severity `0 nit`, `1 minor`, `2 important` or `3 critical`.
-5. **Decide.** Any finding at or above `SECOND_LOOK_BLOCK_AT` denies the command, and the findings go back to Claude to fix. Lower findings pass as advisory context.
-6. **Re-review loop.** After Claude fixes the code and retries, the new diff is reviewed again. After `SECOND_LOOK_MAX_ROUNDS` blocked rounds, the gate stops blocking. It lets the command through and tells Claude to report the unresolved findings to you. Retrying an unchanged diff does not count as a new round.
+1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `git commit`, `git push` and `gh pr create`, including through `cd`, `git -C`, env-var prefixes, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes such as `git commit-graph`, quoted text and heredoc bodies.
+2. **Insist on a reviewable command.** If anything other than `cd` or `git add/status/diff/log` runs before the commit in the same command (`bun run gen && git commit`), the gate asks Claude to run those steps first. Otherwise the reviewed diff would not be the one that lands.
+3. **Capture exactly what lands.**
+   - Commit: the staged diff.
+     - `-a` uses all tracked changes.
+     - A preceding `git add` uses all changes, including untracked files.
+     - Pathspecs use only those paths.
+     - `--amend` diffs against `HEAD~1`.
+   - Push: the pushed ref against the remote branch it updates, then its upstream, then the remote default branch. `--delete`, `--tags` and `--dry-run` are not reviewed.
+   - PR: the branch against `--base`, or the remote default branch.
+4. **Triage**, deterministically and with no model call:
+   - **skip:** only styles, docs, assets or lockfiles changed. No review, so a CSS tweak costs nothing. Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) are never skipped.
+   - **light:** ordinary code. The first available reviewer checks it. If it would block, a second reviewer from a different vendor must confirm the findings first.
+   - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files, or more than 300 changed code lines. Every reviewer checks it in parallel.
+   - Skip-class files that ride along with code are left out of what reviewers see, and are listed as omitted.
+5. **Review.** Every finding must name a concrete failure scenario. It also carries a category (`correctness`, `security`, `data-loss`, `concurrency`, `other`), a severity from `0` nit to `3` critical, and a confidence.
+6. **Decide.** A finding blocks when:
+   - its severity is 3 and its confidence is at least 0.5, or
+   - its severity is 2, its confidence is at least 0.75, and its category is not `other`.
 
-Results are cached by diff, so a `git push` after a reviewed commit of the same changes does not pay twice.
+   Blocked commands go back to Claude with the findings. Up to five non-blocking findings are passed along as advice.
+7. **Re-review.** The next attempt is reviewed against the previous findings: reviewers check whether each is fixed, and raise new findings on untouched lines only at severity 3. Retrying an unchanged diff returns the same verdict without a new review or a new round.
+8. **Hand over.** After `SECOND_LOOK_MAX_ROUNDS` blocked rounds, the gate stops blocking and asks you, through Claude Code's permission prompt with the findings attached.
 
-The gate fails open. A missing CLI, a timeout, unreadable output or a hook error never blocks your work: you get a `second-look:` message saying the change was not reviewed.
+A commit that passed review, or that you approved, is remembered by its patch id. A later `git push` or `gh pr create` that lands only such commits is not reviewed again. `git commit && git push` in one command is allowed only when the push would land nothing unreviewed.
+
+The gate fails open. A missing CLI, a timeout, unusable output or a hook error never blocks your work. You see a `second-look: NOT reviewed` message, and Claude is told to say so.
+
+### It is a quality gate, not a security boundary
+
+It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
 
 ## Manual review
 
@@ -48,6 +63,10 @@ The gate fails open. A missing CLI, a timeout, unreadable output or a hook error
 /second-look:review commit abc1234
 ```
 
+## Overriding a block
+
+The block message, which only you see, includes a `touch <git-dir>/second-look-allow` command. Run it in your own terminal, not through Claude, to let the next blocked attempt through. The file is used once. Claude is not allowed to create the file, edit it or mention it in a command.
+
 ## Configuration
 
 Set these as environment variables, for example in the `env` block of `~/.claude/settings.json`:
@@ -55,19 +74,17 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `SECOND_LOOK` | on | `off` disables the gate |
-| `SECOND_LOOK_PROVIDERS` | `claude,codex,gemini` | Reviewers, in order. Light tier uses the first available one |
-| `SECOND_LOOK_BLOCK_AT` | `2` | Lowest severity that blocks: 3 critical only, 2 important and up |
-| `SECOND_LOOK_MAX_ROUNDS` | `3` | Blocked review rounds before the gate stands down |
-| `SECOND_LOOK_TIMEOUT` | `540` | Seconds per reviewer (the hook itself is capped at 600) |
+| `SECOND_LOOK_PROVIDERS` | `codex,gemini,claude` | Reviewer order. The light tier uses the first available reviewer, and the next one verifies its findings |
+| `SECOND_LOOK_BLOCK_AT` | `2` | `3` blocks on critical findings only |
+| `SECOND_LOOK_MAX_ROUNDS` | `3` | Blocked rounds before the gate asks you instead |
+| `SECOND_LOOK_TIMEOUT` | `240` | Seconds per reviewer |
 | `SECOND_LOOK_CLAUDE_MODEL` | `opus` | Model for the Claude reviewer |
 | `SECOND_LOOK_CODEX_MODEL` | Codex default | Model for Codex |
 | `SECOND_LOOK_GEMINI_MODEL` | CLI default | Model for Gemini or Antigravity |
 
-To let one blocked attempt through, run `touch .git/second-look-allow` in the repository. The file is consumed on use.
-
 ## Prior art
 
-This plugin follows the review approach of Trail of Bits' [`second-opinion`](https://github.com/trailofbits/skills/tree/main/plugins/second-opinion) skill: one captured patch for every provider, read-only reviewers, and an incomplete review is never reported as a clean one. second-look adds the hook gate, risk triage and the re-review loop.
+This plugin follows the review approach of Trail of Bits' [`second-opinion`](https://github.com/trailofbits/skills/tree/main/plugins/second-opinion) skill: one captured patch for every reviewer, read-only reviewers, and an incomplete review is never reported as a clean one. second-look adds the hook gate, the risk triage and the re-review loop.
 
 ## License
 

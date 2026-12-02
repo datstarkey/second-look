@@ -10,7 +10,7 @@ allowed-tools: Bash(node:*) Read Grep Glob
 Run the review engine from the repository root:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" --scope <scope> [--base <ref>] [--commit <sha>] [--focus "<text>"] [--providers claude,codex,gemini] [--tier full|light|auto]
+node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" --scope <scope> [--base <ref>] [--commit <sha>] [--focus "<text>"] [--providers codex,gemini,claude] [--tier full|light|auto]
 ```
 
 - `--scope`: `uncommitted` (default: tracked changes plus untracked files), `staged`, `branch` (against `--base`, default the remote's default branch), or `commit` (needs `--commit`).

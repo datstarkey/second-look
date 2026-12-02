@@ -1,159 +1,192 @@
 // PreToolUse hook: reviews the diff a git commit / git push / gh pr create is about to land.
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { captureDiff, repoRoot } from './lib/diff.mjs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { detect } from './lib/command.mjs'
+import { captureDiff, commitMessages, commitPatchIds, gitPath, patchId, repoRoot, resolveRange } from './lib/diff.mjs'
+import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
-import { buildPrompt, formatFindings, resolveProviders, runReview } from './lib/review.mjs'
+import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
+import { cache, hash, patches, rounds } from './lib/state.mjs'
 
-const BLOCK_AT = Number(process.env.SECOND_LOOK_BLOCK_AT ?? 2)
 const MAX_ROUNDS = Number(process.env.SECOND_LOOK_MAX_ROUNDS ?? 3)
-const DATA = process.env.CLAUDE_PLUGIN_DATA || join(tmpdir(), 'second-look')
-
-const SEP = String.raw`(?:^|[;&|\n{(]|\bthen\s|\bdo\s)\s*`
-const GIT = String.raw`git(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+`
-const COMMIT = new RegExp(`${SEP}${GIT}commit\\b([^;&|\\n]*)`)
-const PUSH = new RegExp(`${SEP}${GIT}push\\b`)
-const PR = new RegExp(String.raw`${SEP}gh\s+pr\s+create\b([^;&|\n]*)`)
-const ADD = new RegExp(`${SEP}${GIT}add\\b`)
-
-function detect(command) {
-  const commit = COMMIT.exec(command)
-  if (commit) {
-    const args = commit[1]
-    const addsFirst = ADD.exec(command)?.index < commit.index
-    const all = /(^|\s)(-[a-zA-Z]*a[a-zA-Z]*|--all)(?=\s|$)/.test(args)
-    return {
-      kind: 'commit',
-      action: 'commit',
-      scope: addsFirst || all ? 'uncommitted' : 'staged',
-      against: /--amend\b/.test(args) ? 'HEAD~1' : 'HEAD',
-    }
-  }
-  const pr = PR.exec(command)
-  if (pr) {
-    const base = pr[1].match(/(?:--base|-B)[=\s]+["']?([^\s"']+)/)?.[1]
-    return { kind: 'publish', action: 'open a pull request', scope: 'branch', base: base && `origin/${base}` }
-  }
-  if (PUSH.test(command)) return { kind: 'publish', action: 'push', scope: 'branch', preferUpstream: true }
-  return null
-}
+const ADVISORY_LIMIT = 5
+const ALLOW_FILE = 'second-look-allow'
 
 const emit = obj => {
   process.stdout.write(JSON.stringify(obj))
   process.exit(0)
 }
+const output = (permissionDecision, reason, context) => ({
+  hookEventName: 'PreToolUse',
+  ...(permissionDecision && { permissionDecision, permissionDecisionReason: reason }),
+  ...(context && { additionalContext: context }),
+})
 // No permissionDecision on a pass: "allow" would also skip the user's own permission prompt.
 const pass = (message, context) =>
   emit({
     ...(message && { systemMessage: `second-look: ${message}` }),
-    ...(context && { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: context } }),
+    ...(context && { hookSpecificOutput: output(null, null, context) }),
   })
-const deny = (message, reason) =>
+const unreviewed = (action, why) =>
+  pass(`NOT reviewed: ${why}`, `second-look did not review this ${action}: ${why}. Tell the user it was not reviewed.`)
+const deny = (message, reason) => emit({ systemMessage: `second-look: ${message}`, hookSpecificOutput: output('deny', reason) })
+const ask = (message, reason) =>
   emit({
     systemMessage: `second-look: ${message}`,
-    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+    hookSpecificOutput: output('ask', reason, `second-look asked the user to decide. Whatever they choose, report this to them:\n${reason}`),
   })
 
-const readJson = (path, fallback) => {
-  try {
-    return JSON.parse(readFileSync(path, 'utf8'))
-  } catch {
-    return fallback
+const isReviewed = id => id && ['passed', 'asked'].includes(patches.get(id)?.status)
+
+async function review(reviewers, args, root) {
+  const key = hash([VERSION, reviewers.map(r => r.name), models(), args])
+  let results = cache.get(key)
+  if (!results) {
+    results = await runReview({ providers: reviewers, prompt: buildPrompt(args), cwd: root })
+    if (results.every(r => r.ok)) cache.set(key, results)
   }
-}
-const writeJson = (path, data) => {
-  mkdirSync(join(path, '..'), { recursive: true })
-  writeFileSync(path, JSON.stringify(data))
+  return results
 }
 
 async function main() {
   if (process.env.SECOND_LOOK === 'off') return
   const input = JSON.parse(readFileSync(0, 'utf8'))
-  const target = detect(input.tool_input?.command ?? '')
-  if (!target) return
+  const { tool_name: tool, tool_input: ti = {} } = input
+  const shell = tool === 'Bash' || tool === 'PowerShell'
+
+  if (String((shell ? ti.command : (ti.file_path ?? ti.notebook_path)) ?? '').includes(ALLOW_FILE)) {
+    return deny(
+      'stopped Claude touching the bypass file',
+      `Only the user may create ${ALLOW_FILE}, from their own terminal. Do not create, edit or reference it.`,
+    )
+  }
+  if (!shell) return
+
+  const found = detect(ti.command ?? '', { cwd: input.cwd ?? process.cwd(), ps: tool === 'PowerShell' })
+  if (!found) return
+  if (found.error) return deny('asked Claude to split the command so the reviewed diff is what lands', found.error)
+  const { target, then } = found
+  const { action } = target
 
   let root
   try {
-    root = repoRoot(input.cwd ?? process.cwd())
+    root = repoRoot(target.cwd)
   } catch {
-    return
+    return unreviewed(action, `${target.cwd} is not inside a git repository`)
   }
 
-  const allowOnce = join(root, '.git', 'second-look-allow')
-  if (existsSync(allowOnce)) {
-    rmSync(allowOnce, { force: true })
-    return pass('skipped once (.git/second-look-allow)')
-  }
-
-  let diff
+  let diff, range
   try {
-    diff = captureDiff(root, target)
+    ;({ diff, range } = captureDiff(root, target))
   } catch (e) {
-    return pass(`could not capture the ${target.scope} diff, not reviewed: ${e.message}`)
+    return unreviewed(action, `could not capture the diff: ${e.message}`)
   }
   if (!diff.trim()) return
 
-  const risk = assessRisk(diff)
-  if (risk.tier === 'skip') return pass(`no review needed (${risk.reasons.join('; ')})`)
+  const pid = target.kind === 'commit' ? patchId(root, diff) : null
 
-  const { found, missing } = resolveProviders()
-  const providers = risk.tier === 'light' ? found.slice(0, 1) : found
-  if (!providers.length) return pass(`no reviewer CLI installed (${missing.join(', ')}), not reviewed`)
-
-  const names = providers.map(p => p.name)
-  const key = createHash('sha256').update(`${names}\0${BLOCK_AT}\0${diff}`).digest('hex')
-  const cacheFile = join(DATA, 'reviews', `${key}.json`)
-  let results = readJson(cacheFile, null)
-  if (!results) {
-    let prompt
-    try {
-      prompt = buildPrompt({ diff, root, action: target.action })
-    } catch (e) {
-      return pass(`not reviewed: ${e.message}`)
+  // `git commit && git push`: the push also lands older commits, which must already have been reviewed.
+  const finish = (message, context) => {
+    if (then) {
+      let ok = false
+      try {
+        ok = commitPatchIds(root, resolveRange(root, then)).every(isReviewed)
+      } catch {}
+      if (!ok) {
+        return deny(
+          'commit is fine; asked Claude to push separately',
+          `second-look cleared the commit, but the ${then.action} also lands earlier commits it has not reviewed. ` +
+            `Run the commit on its own, then the ${then.action} on its own.`,
+        )
+      }
     }
-    results = await runReview({ providers, prompt, cwd: root })
-    if (results.every(r => r.ok)) writeJson(cacheFile, results)
+    return pass(message, context)
   }
 
-  const done = results.filter(r => r.ok)
+  const known = pid && patches.get(pid)
+  if (known?.status === 'passed') return finish()
+  if (known?.status === 'asked') return ask('same change you were asked about before', formatFindings(known.findings))
+  if (range) {
+    const ids = commitPatchIds(root, range)
+    if (ids.length && ids.every(isReviewed)) return pass(`all ${ids.length} commit(s) were reviewed at commit time`)
+  }
+
+  const risk = assessRisk(diff)
+  if (risk.tier === 'skip') {
+    if (pid) patches.set(pid, { status: 'passed' })
+    return finish(`no review needed (${risk.reasons.join('; ')})`)
+  }
+
+  const { found: installed, missing } = resolveProviders()
+  if (!installed.length) return unreviewed(action, `no reviewer CLI installed (${missing.join(', ')})`)
+  const reviewers = risk.tier === 'light' ? installed.slice(0, 1) : installed
+
+  const intent = target.kind === 'commit' ? target.intent : commitMessages(root, range)
+  const roundId = hash([input.session_id, root])
+  const round = rounds.get(roundId)
+  const diffKey = hash([risk.reviewed, intent])
+  const args = { diff: risk.reviewed, root, action, intent, omitted: risk.omitted, previous: round?.findings }
+  const header = names => `${risk.tier} review by ${names.join(', ')} (${risk.reasons.join('; ')})`
+
+  const block = (state, unchanged) => {
+    const list = formatFindings(state.findings)
+    const allowFile = gitPath(root, ALLOW_FILE)
+    if (existsSync(allowFile)) {
+      rmSync(allowFile, { force: true })
+      rounds.clear(roundId)
+      if (pid) patches.set(pid, { status: 'asked', findings: state.findings })
+      return finish('allowed once by you despite findings', `The user allowed this ${action} despite these second-look findings. Mention them in your summary:\n${list}`)
+    }
+    if (state.count > MAX_ROUNDS) {
+      rounds.clear(roundId)
+      if (pid) patches.set(pid, { status: 'asked', findings: state.findings })
+      return ask(`${state.header}: still failing after ${MAX_ROUNDS} rounds, your call`, `second-look findings after ${MAX_ROUNDS} fix rounds:\n${list}`)
+    }
+    if (!unchanged) rounds.set(roundId, state)
+    return deny(
+      `${state.header}: blocked, round ${state.count}/${MAX_ROUNDS}. To override once, run \`touch ${allowFile}\` in your own terminal`,
+      `second-look blocked this ${action} (round ${state.count} of ${MAX_ROUNDS}). Fix these, then retry; ` +
+        `the fix is checked against these findings.\n${list}\n\n` +
+        (unchanged ? 'The change is identical to the one already blocked.\n' : '') +
+        'If you believe a finding is wrong, do not retry unchanged and do not work around this hook: explain your reasoning to the user and stop.',
+    )
+  }
+
+  // An unchanged retry gets the same verdict without a new review or a new round.
+  if (round?.diffKey === diffKey) return block(round, true)
+
+  let results
+  try {
+    results = await review(reviewers, args, root)
+  } catch (e) {
+    if (e instanceof DiffTooLarge) return ask(`too large to review`, `second-look could not review this ${action}: ${e.message}.`)
+    throw e
+  }
+  let findings = collect(results)
+  const done = results.filter(r => r.ok).map(r => r.provider)
   const failed = results.filter(r => !r.ok).map(r => `${r.provider} failed: ${r.error}`)
-  const header = `${risk.tier} review by ${done.map(r => r.provider).join(', ') || 'nobody'} (${risk.reasons.join('; ')})`
-  if (!done.length) return pass(`review incomplete, not blocking. ${failed.join(' | ')}`)
+  if (!done.length) return unreviewed(action, failed.join(' | '))
 
-  const blocking = formatFindings(done, BLOCK_AT)
-  const roundsFile = join(DATA, 'rounds', `${input.session_id ?? 'none'}-${target.kind}.json`)
-  const rounds = readJson(roundsFile, { count: 0, lastKey: null })
-
-  if (!blocking) {
-    rmSync(roundsFile, { force: true })
-    const advisory = formatFindings(done)
-    return pass(
-      `${header}: pass${failed.length ? `; ${failed.join(' | ')}` : ''}`,
-      advisory && `second-look found only non-blocking issues in this ${target.action}. Consider them:\n${advisory}`,
-    )
+  // One reviewer is not enough to block: a second vendor must confirm before the agent is stopped.
+  if (risk.tier === 'light' && findings.some(isBlocking) && installed[1]) {
+    const verify = await review([installed[1]], { ...args, verify: findings.filter(isBlocking) }, root)
+    if (verify[0].ok) {
+      findings = [...findings.filter(f => !isBlocking(f)), ...collect(verify)]
+      done.push(`${installed[1].name} (verifying)`)
+    } else failed.push(`${installed[1].name} verification failed: ${verify[0].error}`)
   }
 
-  // Re-trying an unchanged diff must not count as a new round, or retries alone would get it through.
-  if (rounds.lastKey !== key) writeJson(roundsFile, { count: ++rounds.count, lastKey: key })
-  if (rounds.count > MAX_ROUNDS) {
-    rmSync(roundsFile, { force: true })
-    return pass(
-      `${header}: still failing after ${MAX_ROUNDS} rounds, letting it through for you to decide`,
-      `second-look stopped blocking after ${MAX_ROUNDS} review rounds, but these findings are unresolved. ` +
-        `Tell the user plainly that they remain:\n${blocking}`,
+  const blocking = findings.filter(isBlocking)
+  const note = failed.length ? `; ${failed.join(' | ')}` : ''
+  if (!blocking.length) {
+    rounds.clear(roundId)
+    if (pid) patches.set(pid, { status: 'passed' })
+    const advisory = findings.filter(f => f.severity >= 1).slice(0, ADVISORY_LIMIT)
+    return finish(
+      `${header(done)}: pass${note}`,
+      advisory.length && `second-look passed this ${action} with non-blocking findings. Consider them:\n${formatFindings(advisory)}`,
     )
   }
-
-  deny(
-    `${header}: blocked, round ${rounds.count}/${MAX_ROUNDS}`,
-    `second-look adversarial review blocked this ${target.action} (round ${rounds.count} of ${MAX_ROUNDS}). ` +
-      `Fix these findings, then retry; the change is reviewed again.\n${blocking}\n\n` +
-      `If you believe a finding is wrong, do not work around this hook. Explain why to the user and let them decide: ` +
-      `they can allow one attempt with \`touch .git/second-look-allow\`, or set SECOND_LOOK=off.` +
-      (failed.length ? `\n(${failed.join(' | ')})` : ''),
-  )
+  return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, header: header(done) + note })
 }
 
-main().catch(e => pass(`hook error, not reviewed: ${e.message}`))
+main().catch(e => pass(`hook error, NOT reviewed: ${e.message}`, `second-look crashed and did not review this command: ${e.message}. Tell the user.`))

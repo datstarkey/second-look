@@ -3,23 +3,41 @@
   "properties": {
     "findings": {
       "type": "array",
+      "description": "Defects in the change. An empty array is a valid, common answer.",
       "items": {
         "type": "object",
         "properties": {
-          "title": { "type": "string" },
-          "body": { "type": "string" },
-          "severity": { "type": "integer", "minimum": 0, "maximum": 3 },
-          "file": { "type": ["string", "null"] },
-          "line": { "type": ["integer", "null"] },
-          "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+          "title": { "type": "string", "description": "One-line statement of the defect." },
+          "body": { "type": "string", "description": "Why it is wrong and how to fix it." },
+          "failure_scenario": {
+            "type": "string",
+            "description": "The specific input or sequence of events, and the wrong result it produces."
+          },
+          "category": {
+            "type": "string",
+            "enum": ["correctness", "security", "data-loss", "concurrency", "other"]
+          },
+          "severity": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3,
+            "description": "3 exploitable hole, data loss or broken main path; 2 wrong behaviour on a realistic input; 1 low impact or unverified; 0 note."
+          },
+          "file": { "type": ["string", "null"], "description": "Repository-relative path." },
+          "line": { "type": ["integer", "null"], "description": "Line in the new version of the file." },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "0.9 traced in code you read; 0.6 inferred from the diff alone; 0.3 guess."
+          }
         },
-        "required": ["title", "body", "severity", "file", "line", "confidence"],
+        "required": ["title", "body", "failure_scenario", "category", "severity", "file", "line", "confidence"],
         "additionalProperties": false
       }
     },
-    "verdict": { "type": "string", "enum": ["pass", "fail"] },
-    "summary": { "type": "string" }
+    "summary": { "type": "string", "description": "One or two sentences on the change and your overall assessment." }
   },
-  "required": ["findings", "verdict", "summary"],
+  "required": ["findings", "summary"],
   "additionalProperties": false
 }
