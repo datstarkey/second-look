@@ -7,6 +7,8 @@ const PREFIX_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'unti
 const SHELLS = { bash: false, sh: false, zsh: false, dash: false, cmd: false, pwsh: true, powershell: true }
 const ASSIGNMENT = /^[A-Za-z_]\w*=/
 const SEPARATORS = ';|&\n(){}'
+// Stands in for a command that is only a redirection, such as `> file`, which truncates a file.
+const REDIRECT = '>'
 
 function split(line, ps) {
   const cmds = []
@@ -14,12 +16,14 @@ function split(line, ps) {
   let argv = []
   let word = ''
   let inWord = false
+  let quoted = false
   let quote = null
   const esc = ps ? '`' : '\\'
   const endWord = () => {
     if (inWord) argv.push(word)
     word = ''
     inWord = false
+    quoted = false
   }
   const endCmd = () => {
     endWord()
@@ -36,9 +40,11 @@ function split(line, ps) {
     } else if (c === '"' || c === "'") {
       quote = c
       inWord = true
+      quoted = true
     } else if (c === esc && i + 1 < line.length) {
       word += line[++i]
       inWord = true
+      quoted = true
     } else if (!ps && c === '<' && line[i + 1] === '<' && line[i + 2] !== '<') {
       const m = /^<<-?\s*(['"]?)([\w.-]+)\1/.exec(line.slice(i))
       if (m) {
@@ -48,11 +54,12 @@ function split(line, ps) {
     } else if (c === '#' && !inWord) {
       while (i + 1 < line.length && line[i + 1] !== '\n') i++
     } else if (c === '>' || c === '<' || (c === '&' && line[i + 1] === '>')) {
-      // A redirection is not an argument: drop an fd prefix such as the `2` of `2>&1`, and the target.
-      if (/^(\d+|\*)$/.test(word)) {
+      // A redirection is not an argument: drop an unquoted fd prefix such as the `2` of `2>&1`, and the target.
+      if (!quoted && /^(\d+|\*)$/.test(word)) {
         word = ''
         inWord = false
       } else endWord()
+      if (!argv.length) argv.push(REDIRECT)
       i = skipRedirect(line, i)
     } else if (c === '\n' && heredocs.length) {
       endCmd()
@@ -98,6 +105,7 @@ function skipRedirect(line, i) {
 }
 
 function normalize(argv) {
+  if (argv[0] === REDIRECT && argv.length > 1) argv = argv.slice(1)
   let i = 0
   while (i < argv.length && (PREFIX_WORDS.has(argv[i]) || ASSIGNMENT.test(argv[i]))) i++
   if (argv[i] === 'env') {
@@ -160,12 +168,14 @@ function parseCommitArgs(args, o) {
       else if (name === '--amend') o.amend = true
       else if (name === '--include') o.include = true
       else if (name === '--message') o.messages.push(value ?? args[++i])
+      else if (/^--(pathspec-from-file|patch|interactive)$/.test(name)) o.unsupported = name
       else if (COMMIT_VALUE_LONG.has(name) && value === undefined) i++
     } else if (a.startsWith('-') && a.length > 1) {
       for (let k = 1; k < a.length; k++) {
         const ch = a[k]
         if (ch === 'a') o.all = true
         else if (ch === 'i') o.include = true
+        else if (ch === 'p') o.unsupported = '-p'
         else if ('mFCct'.includes(ch)) {
           const value = a.slice(k + 1) || args[++i]
           if (ch === 'm') o.messages.push(value)
@@ -186,6 +196,7 @@ const ONE_REF = 'Push one branch per command, for example `git push origin <bran
 function parsePush(args) {
   const positional = []
   let tags = false
+  let every = false
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
     if (a === '--') {
@@ -193,13 +204,13 @@ function parsePush(args) {
       break
     }
     if (/^(--delete|--dry-run)$/.test(a) || /^-[a-zA-Z]*[dn]/.test(a)) return null
-    if (/^(--all|--mirror|--branches)$/.test(a)) return { error: ONE_REF }
+    if (/^(--all|--mirror|--branches)$/.test(a)) every = true
     if (a === '--tags') tags = true
     if (PUSH_VALUE_OPTS.has(a)) i++
     else if (!a.startsWith('-')) positional.push(a)
   }
   const [remote, refspec, ...more] = positional
-  if (more.length) return { error: ONE_REF }
+  if (every || more.length) return { error: ONE_REF }
   // `git push --tags` with no refspec pushes only tags.
   if (!refspec) return tags ? null : { preferUpstream: true }
   const [src, dst = src] = refspec.replace(/^\+/, '').split(':')
@@ -231,12 +242,23 @@ function classify(argv) {
   }
   if (name !== 'git') return { kind: 'other' }
   const { dir, sub, args } = gitParts(argv)
-  if (sub === 'commit') return { kind: 'commit', dir, opts: parseCommit(args) }
+  if (sub === 'commit') {
+    const opts = parseCommit(args)
+    if (opts.unsupported) {
+      return {
+        kind: 'invalid',
+        error: `second-look cannot replay \`git commit ${opts.unsupported}\`. Stage the changes with \`git add <paths>\` as its own command, then run \`git commit\` without it.`,
+      }
+    }
+    return { kind: 'commit', dir, opts }
+  }
   if (sub === 'push') {
     const push = parsePush(args)
     if (push?.error) return { kind: 'invalid', error: push.error }
     return push ? { kind: 'publish', action: 'push', dir, ...push } : { kind: 'prep' }
   }
+  // An interactive or stdin-fed add cannot be replayed, so it must run on its own before a commit.
+  if (sub === 'add' && args.some(a => /^--(patch|interactive|edit|pathspec-from-file)\b/.test(a) || /^-[a-zA-Z]*[pie]/.test(a))) return { kind: 'other' }
   if (PREP_GIT.has(sub)) return { kind: 'prep', dir, add: sub === 'add' && ['add', ...args] }
   return { kind: 'other' }
 }
@@ -249,7 +271,7 @@ function toTarget(c, cwd, steps) {
   const { all, amend, include, paths, messages } = c.opts
   const target = { kind: 'commit', action: 'commit', cwd, scope: 'index', against: amend ? 'HEAD~1' : 'HEAD', intent: messages.join('\n\n') }
   // `git commit -- <paths>` (--only) commits HEAD plus those paths, ignoring anything else staged.
-  if (paths.length && !include) return { ...target, steps: [{ reset: true }, { cwd, args: ['add', '--', ...paths] }] }
+  if (paths.length && !include) return { ...target, steps: [{ cwd, only: paths }] }
   return {
     ...target,
     steps: [...steps, ...(paths.length ? [{ cwd, args: ['add', '--', ...paths] }] : []), ...(all ? [{ cwd, args: ['add', '-u'] }] : [])],

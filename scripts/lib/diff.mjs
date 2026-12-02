@@ -84,8 +84,12 @@ export function captureCommit(root, { against, steps }) {
     const index = gitPath(root, 'index')
     if (existsSync(index)) copyFileSync(index, env.GIT_INDEX_FILE)
     for (const step of steps) {
-      if (step.reset) git(root, ['read-tree', resolve(root, 'HEAD') ? 'HEAD' : '--empty'], undefined, env)
-      else git(step.cwd, step.args, undefined, env)
+      if (step.only) {
+        // As `git commit -- <paths>` does: HEAD plus the matching paths the index knows; untracked files stay out.
+        const known = git(step.cwd, ['ls-files', '--full-name', '-z', '--', ...step.only], undefined, env)
+        git(root, ['read-tree', resolve(root, 'HEAD') ? 'HEAD' : '--empty'], undefined, env)
+        if (known) git(root, ['--literal-pathspecs', 'add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], known, env)
+      } else git(step.cwd, step.args, undefined, env)
     }
     const base = mustResolve(root, against, 'ref')
     const diff = git(root, ['diff', '--cached', ...FLAGS, base, '--'], undefined, env)
@@ -94,6 +98,48 @@ export function captureCommit(root, { against, steps }) {
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
+}
+
+const configured = (root, key) => {
+  try {
+    return Boolean(git(root, ['config', '--get', key]).trim())
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Whether staging the changed files would run a clean filter such as Git LFS. Git LFS is often configured
+ * globally, so this checks the changed files' attributes, not just the config.
+ */
+function filteredChanges(root) {
+  const changed = git(root, ['ls-files', '-z', '--modified', '--others', '--exclude-standard'])
+  if (!changed) return false
+  const attrs = git(root, ['check-attr', '-z', '--stdin', 'filter'], changed).split('\0')
+  const names = new Set(attrs.filter((_, i) => i % 3 === 2 && !['unspecified', 'unset', 'set', ''].includes(attrs[i])))
+  return [...names].some(name => configured(root, `filter.${name}.clean`) || configured(root, `filter.${name}.process`))
+}
+
+/** Why the staging steps cannot be replayed safely before the user approves the command, or null. */
+export function replayProblem(root, steps) {
+  if (!steps.length) return null
+  const sameRepo = cwd => {
+    try {
+      return repoRoot(cwd) === root
+    } catch {
+      return false
+    }
+  }
+  if (!steps.every(s => sameRepo(s.cwd))) {
+    return 'This command stages files in a different worktree or repository from the commit. Run the `git add` as its own command first, then the commit.'
+  }
+  if (filteredChanges(root)) {
+    return (
+      'This repository uses git filters such as Git LFS, and second-look will not run them before the command is approved. ' +
+      'Run `git add` as its own command first, then `git commit` without `-a`, `--include` or paths.'
+    )
+  }
+  return null
 }
 
 const treeOf = (cwd, sha) => (sha === EMPTY_TREE ? sha : git(cwd, ['rev-parse', `${sha}^{tree}`]).trim())

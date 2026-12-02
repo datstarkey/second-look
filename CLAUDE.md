@@ -36,7 +36,8 @@ Each of these exists because breaking it caused, or would cause, a real failure:
 - **The diff reaches reviewers over stdin only,** inside delimiter tags carrying a fresh random nonce. A static `END DIFF` marker can be forged by a diff line.
 - **The reviewed diff must be the landed diff.**
   - A command may hold one gated action, plus one push directly after a commit. Other steps before it, or further gated actions after it, are denied with instructions to split them.
-  - The tokenizer drops redirections and `#` comments; otherwise `2>&1` became a pathspec and emptied the diff.
+  - The tokenizer drops redirections and `#` comments; otherwise `2>&1` became a pathspec and emptied the diff. A command that is only a redirection (`> file`, which truncates the file) is kept as a `>` command, so it counts as another step and is denied. An fd prefix is dropped only when unquoted.
+  - `replayProblem` denies replays that would be wrong or have side effects before approval: a `git add` in another worktree, and staging changed files that have a configured clean filter such as Git LFS. Git LFS is often configured globally, so it checks the changed files' `filter` attribute, not only the config. `git add -p/-i/-e/--pathspec-from-file` and `git commit -p/--interactive/--pathspec-from-file` cannot be replayed, so they are denied too.
   - A commit is captured by `captureCommit`, which replays the staging steps on a copy of the index: `git add` from the same command, `-a`, `--include` and pathspecs, run with raw pathspecs from the command's directory so pathspec magic still works.
   - Pushes of other refs and `--base` change the range; see `resolveRange`.
 - **Commit identity is exact content:** the parent tree and the new tree. `git patch-id` ignores whitespace, so a pass could carry over to a Python change with different indentation. A stored pass keeps its findings and counts only while none of them would block under the current policy.

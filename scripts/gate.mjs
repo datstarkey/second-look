@@ -1,7 +1,7 @@
 // PreToolUse hook: reviews the diff a git commit / git push / gh pr create is about to land.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { detect } from './lib/command.mjs'
-import { captureCommit, captureDiff, commitFingerprints, commitMessages, gitPath, repoRoot, resolveRange } from './lib/diff.mjs'
+import { captureCommit, captureDiff, commitFingerprints, commitMessages, gitPath, replayProblem, repoRoot, resolveRange } from './lib/diff.mjs'
 import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
 import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
@@ -75,6 +75,9 @@ async function main() {
   } catch {
     return unreviewed(action, `${target.cwd} is not inside a git repository`)
   }
+
+  const problem = target.kind === 'commit' && replayProblem(root, target.steps)
+  if (problem) return deny('asked Claude to stage separately so the reviewed diff is what lands', problem)
 
   let diff, range, fingerprint
   try {

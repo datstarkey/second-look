@@ -26,13 +26,15 @@ Requires Node.js 18 or later and git.
 
 1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `git commit`, `git push` and `gh pr create`, including through `cd`, `git -C`, env-var prefixes, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes such as `git commit-graph`, quoted text and heredoc bodies.
 2. **Insist on a reviewable command.** Redirections (`2>&1`, `> log`) and `#` comments are ignored. The gate asks Claude to split the command when:
-   - anything other than `cd` or `git add/status/diff/log` runs before the commit (`bun run gen && git commit`);
+   - anything other than `cd` or `git add/status/diff/log` runs before the commit (`bun run gen && git commit`), including a bare redirection such as `> file`, an interactive `git add -p`, or a `git add` in another worktree;
+   - staging in the same command would run a clean filter such as Git LFS on a changed file, which the gate will not run before you approve;
+   - the commit uses `-p`, `--interactive` or `--pathspec-from-file`;
    - a second commit, push or pull request follows the first, except one push directly after a commit;
    - a push names several branches, or uses `--all` or `--mirror`.
 
    Otherwise the reviewed diff would not be the one that lands.
 3. **Capture exactly what lands.**
-   - Commit: the gate copies the index, replays on the copy any `git add` from the same command, plus `-a`, `--include` or the commit's pathspecs, and diffs the result. That is exactly what the commit records; the real index is not touched. `--amend` diffs against `HEAD~1`.
+   - Commit: the gate copies the index, replays on the copy any `git add` from the same command, plus `-a`, `--include` or the commit's pathspecs, and diffs the result. As in git, `git commit -- <paths>` takes only paths git already tracks. That is exactly what the commit records; the real index is not touched. `--amend` diffs against `HEAD~1`.
    - Push: the pushed ref against the remote branch it updates, then its upstream, then the remote default branch. `--delete`, `--dry-run` and `git push --tags` with no branch are not reviewed.
    - PR: the branch against `--base`, or the remote default branch.
 4. **Triage**, deterministically and with no model call:

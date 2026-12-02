@@ -146,7 +146,7 @@ function run(path, args, { input, cwd, timeoutMs }) {
 
 const isNum = (v, lo, hi) => typeof v === 'number' && v >= lo && v <= hi
 const { properties: TOP } = JSON.parse(SCHEMA)
-const onlyKeys = (o, allowed) => Object.keys(o).every(k => k in allowed)
+const onlyKeys = (o, allowed) => Object.keys(o).every(k => Object.hasOwn(allowed, k))
 
 function validFinding(f) {
   return (
