@@ -15,7 +15,7 @@ const WIN = process.platform === 'win32'
 export const SEVERITY = ['nit', 'minor', 'important', 'critical']
 const CATEGORIES = ['correctness', 'security', 'data-loss', 'concurrency', 'other']
 // Claude last: in the one-reviewer tier it would be Claude reviewing Claude's own work.
-const DEFAULT_PROVIDERS = 'codex,gemini,claude'
+const DEFAULT_PROVIDERS = 'codex,agy,claude'
 
 const INSTRUCTION = 'Review the change supplied on stdin. Reply with only the JSON object it describes.'
 const env = name => process.env[`SECOND_LOOK_${name}`]
@@ -25,7 +25,7 @@ const BLOCK_AT = Number(env('BLOCK_AT') ?? 2)
 const DEADLINE = Date.now() + Number(env('TIMEOUT') ?? 900) * 1000
 // A reviewer that streams progress and then goes quiet this long is treated as stuck.
 const STALL_MS = Number(env('STALL') ?? 180) * 1000
-export const models = () => ({ claude: env('CLAUDE_MODEL') ?? 'opus', codex: env('CODEX_MODEL'), gemini: env('GEMINI_MODEL') })
+export const models = () => ({ claude: env('CLAUDE_MODEL') ?? 'opus', codex: env('CODEX_MODEL'), agy: env('AGY_MODEL') })
 const modelArgs = (flag, name) => {
   const model = models()[name]
   return model ? [flag, model] : []
@@ -77,13 +77,8 @@ const PROVIDERS = {
     ],
     outFile: true,
   },
-  gemini: {
-    bin: 'gemini',
-    args: () => ['--approval-mode', 'default', '--output-format', 'text', ...modelArgs('--model', 'gemini'), '-p', INSTRUCTION],
-  },
-  // Antigravity replaces Gemini CLI for accounts that get UNSUPPORTED_CLIENT. It ignores piped stdin in -p mode,
-  // and stream-json mode auto-approves every tool, so the deny rules are what keep it read-only.
-  // agy has no rule for search_web; it stays available, as Gemini CLI's search does.
+  // Antigravity ignores piped stdin in -p mode, and stream-json mode auto-approves every tool, so the deny rules
+  // are what keep it read-only. agy has no rule for search_web, so it can still search.
   agy: {
     bin: 'agy',
     args: () => [
@@ -92,7 +87,7 @@ const PROVIDERS = {
       '--disable-slash-commands',
       '--json-schema', SCHEMA_ARG,
       '--settings', AGY_SETTINGS,
-      ...modelArgs('--model', 'gemini'),
+      ...modelArgs('--model', 'agy'),
     ],
     streams: true,
     input: prompt => `${JSON.stringify({ event: 'user', message: { content: `${INSTRUCTION}\n\n${prompt}` } })}\n`,
@@ -114,14 +109,13 @@ function locate(bin) {
   return WIN ? (hits.find(p => /\.exe$/i.test(p)) ?? hits.find(p => /\.(cmd|bat)$/i.test(p)) ?? null) : hits[0]
 }
 
-/** Resolves a comma list to installed providers, in order; "gemini" falls back to agy. */
+/** Resolves a comma list to installed providers, in order. */
 export function resolveProviders(list = env('PROVIDERS') ?? DEFAULT_PROVIDERS) {
   const found = []
   const missing = []
   for (const name of list.split(',').map(s => s.trim()).filter(Boolean)) {
-    const candidates = name === 'gemini' ? ['gemini', 'agy'] : [name]
-    const hit = candidates.map(c => PROVIDERS[c] && { name: c, path: locate(PROVIDERS[c].bin) }).find(c => c?.path)
-    if (hit) found.push(hit)
+    const path = PROVIDERS[name] && locate(PROVIDERS[name].bin)
+    if (path) found.push({ name, path })
     else missing.push(name)
   }
   return { found, missing }

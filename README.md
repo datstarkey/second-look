@@ -2,7 +2,7 @@
 
 Adversarial code review for Claude Code. Before Claude runs `git commit`, `git push` or `gh pr create`, other models review the diff and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings.
 
-Reviewers run in parallel: **Codex** (`codex exec`, read-only sandbox), **Gemini** (`gemini`, or Antigravity `agy` when Gemini CLI is not installed) and **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus). Missing CLIs are skipped. The Gemini CLI path is untested.
+Reviewers run in parallel: **Codex** (`codex exec`, read-only sandbox), **Antigravity** (Google's `agy` CLI) and **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus). Missing CLIs are skipped.
 
 ## Install
 
@@ -16,8 +16,7 @@ Install and sign in to the reviewer CLIs you want:
 | Reviewer | Install |
 |----------|---------|
 | Codex | `npm i -g @openai/codex`, then `codex login` |
-| Gemini | `npm i -g @google/gemini-cli`, then sign in, or set `GEMINI_API_KEY`. Personal Google accounts now get `UNSUPPORTED_CLIENT`; use a Workspace account with a Gemini Code Assist or Developer Program plan, an API key, or [Antigravity](https://antigravity.google/docs/cli/getting-started) (`agy`) |
-| Antigravity | Install `agy` and sign in. If Gemini CLI is also installed but cannot sign in, set `SECOND_LOOK_PROVIDERS=codex,agy,claude`, because `gemini` is tried before `agy` |
+| Antigravity | `brew install --cask antigravity-cli` on macOS, or see [getting started](https://antigravity.google/docs/cli/getting-started). Run `agy` once to sign in, or set `GEMINI_API_KEY` |
 | Claude | Already there: it is Claude Code |
 
 Requires Node.js 18 or later and git.
@@ -57,7 +56,7 @@ The gate fails open. A missing CLI, a timeout, unusable output or a hook error n
 
 ### It is a quality gate, not a security boundary
 
-Reviewers can read the repository. Codex runs in a read-only sandbox without network access. Claude runs `/code-review` with Claude Code's normal tools under your own permission settings: `git` commands, file reads and subagents are pre-approved, and MCP tools are denied. Your permission settings decide anything else it tries, so text in a reviewed diff could steer it into running commands those settings allow. Antigravity runs with rules that deny file writes, shell commands and MCP, but it can still use web search, which has no deny rule; Gemini CLI can also search. Antigravity also saves each conversation, including the diff, under `~/.gemini/antigravity-cli/conversations`.
+Reviewers can read the repository. Codex runs in a read-only sandbox without network access. Claude runs `/code-review` with Claude Code's normal tools under your own permission settings: `git` commands, file reads and subagents are pre-approved, and MCP tools are denied. Your permission settings decide anything else it tries, so text in a reviewed diff could steer it into running commands those settings allow. Antigravity runs with rules that deny file writes, shell commands and MCP, but it can still use web search, which has no deny rule; Antigravity also saves each conversation, including the diff, under `~/.gemini/antigravity-cli/conversations`.
 
 It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
 
@@ -84,14 +83,14 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `SECOND_LOOK` | on | `off` disables the gate |
-| `SECOND_LOOK_PROVIDERS` | `codex,gemini,claude` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings. `gemini` falls back to `agy`; name `agy` to use it directly |
+| `SECOND_LOOK_PROVIDERS` | `codex,agy,claude` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings |
 | `SECOND_LOOK_BLOCK_AT` | `2` | `3` blocks on critical findings only |
 | `SECOND_LOOK_MAX_ROUNDS` | `3` | Blocked rounds before the gate asks you instead |
 | `SECOND_LOOK_TIMEOUT` | `900` | Seconds for the whole review, shared by every reviewer and verifier. Keep it under the hook's 960 s limit |
 | `SECOND_LOOK_STALL` | `180` | Seconds without output before a streaming reviewer (Claude, Antigravity) is stopped as stuck |
 | `SECOND_LOOK_CLAUDE_MODEL` | `opus` | Model for the Claude reviewer |
 | `SECOND_LOOK_CODEX_MODEL` | Codex default | Model for Codex |
-| `SECOND_LOOK_GEMINI_MODEL` | CLI default | Model for Gemini or Antigravity |
+| `SECOND_LOOK_AGY_MODEL` | CLI default (`gemini-4-neon-high`) | Model for Antigravity; `agy models` lists them |
 
 ## Prior art
 

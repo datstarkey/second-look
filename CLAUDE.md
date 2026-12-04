@@ -1,6 +1,6 @@
 # second-look
 
-Claude Code plugin. A PreToolUse hook sends the diff of `git commit`, `git push` or `gh pr create` to external reviewer CLIs (Codex, Gemini or Antigravity, and Claude), and blocks the command on serious findings. A skill provides the same review on demand. README.md is the user-facing spec; keep it in sync with behaviour and configuration.
+Claude Code plugin. A PreToolUse hook sends the diff of `git commit`, `git push` or `gh pr create` to external reviewer CLIs (Codex, Antigravity and Claude), and blocks the command on serious findings. A skill provides the same review on demand. README.md is the user-facing spec; keep it in sync with behaviour and configuration.
 
 ## Layout
 
@@ -26,9 +26,8 @@ Each of these exists because breaking it caused, or would cause, a real failure:
 - **Fail open, loudly.** A missing CLI, a timeout, unusable output or a crash never blocks the user's command. It emits a `systemMessage` for the user and `additionalContext` telling the agent the change went unreviewed.
 - **Never emit `permissionDecision: "allow"`.** It skips the user's own permission prompt. A pass means no decision. A hand-over to the user means `ask`.
 - **Codex and Antigravity reviewers are truly read-only. Claude is not, by the owner's choice.**
-  - Claude runs `claude -p '/code-review medium'` with the reviewer prompt on stdin, which becomes the skill's review target. It keeps Claude Code's normal tools under the user's own permission settings; `--allowedTools 'Bash(git *),Read,Grep,Glob,Agent'` pre-approves what `/code-review` needs. Keep `--strict-mcp-config --disallowedTools mcp__*`: installed plugins can register MCP tools that survive `--strict-mcp-config` (tested: workbench's `run_in_terminal`). The forked skill calls `StructuredOutput` itself, so the findings come from that tool call, not from the top-level `result` event.
+  - Claude runs `claude -p '/code-review medium'` with the reviewer prompt on stdin, which becomes the skill's review target. It keeps Claude Code's normal tools under the user's own permission settings; `--allowedTools 'Bash(git *),Read,Grep,Glob,Agent'` pre-approves what `/code-review` needs. Keep `--strict-mcp-config --disallowedTools mcp__*`: installed plugins can register MCP tools that survive `--strict-mcp-config` (tested: workbench's `run_in_terminal`). The forked skill calls `StructuredOutput` itself, so the findings come from that tool call, not from the top-level `result` event; about half the time it writes the JSON as text instead, which arrives as `result.result` and still goes through `parseReview`.
   - Codex runs under `--sandbox read-only --ephemeral`.
-  - Gemini runs under `--approval-mode default`.
   - Antigravity (`agy`) ignores piped stdin in `-p` mode, so it takes the prompt as one `stream-json` event. In that mode it approves every tool by itself, so `--settings` must deny `write_file`, `command` and `mcp`. Those are the only valid deny actions besides `read_file`: agy silently ignores unknown ones, including `*`. Tested: with the deny rules, writes, commands and subagent writes are refused. `search_web` cannot be denied.
   - Never add `--yolo`, `--dangerously-skip-permissions` or similar flags.
 - **Reviewers run with `SECOND_LOOK=off`**, so they can never re-enter this hook.

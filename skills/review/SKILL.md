@@ -1,6 +1,6 @@
 ---
 name: review
-description: Run an adversarial code review of local changes with external models (Claude Opus, Codex, Gemini) in parallel. Use when the user asks for a second look, second opinion, adversarial review, cross-model review, or a codex/gemini review of uncommitted changes, a branch, or a commit.
+description: Run an adversarial code review of local changes with external models (Claude Opus, Codex, Antigravity) in parallel. Use when the user asks for a second look, second opinion, adversarial review, cross-model review, or a codex/agy review of uncommitted changes, a branch, or a commit.
 argument-hint: "[uncommitted|staged|branch [base]|commit <sha>] [focus]"
 allowed-tools: Bash(node:*) Read Grep Glob
 context: fork
@@ -13,7 +13,7 @@ You run in the background, without the conversation. Your final message is the r
 Run the review engine from the repository root:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" --scope <scope> [--base <ref>] [--commit <sha>] [--focus "<text>"] [--providers codex,gemini,claude] [--tier full|light|auto]
+node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" --scope <scope> [--base <ref>] [--commit <sha>] [--focus "<text>"] [--providers codex,agy,claude] [--tier full|light|auto]
 ```
 
 - `--scope`: `uncommitted` (default: tracked changes plus untracked files), `staged`, `branch` (against `--base`, default the remote's default branch), or `commit` (needs `--commit`).
