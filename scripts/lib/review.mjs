@@ -37,7 +37,8 @@ const PROVIDERS = {
   claude: {
     bin: 'claude',
     // --tools limits what exists; --allowedTools only pre-approves. --restricted, --strict-mcp-config and
-    // --disable-slash-commands drop command-running tools, the user's MCP servers and skills.
+    // --disable-slash-commands drop command-running tools, the user's MCP servers and skills. Plugins can still
+    // register MCP tools that survive all of those (workbench's run_in_terminal did), so deny mcp__* outright.
     args: () => [
       '-p', INSTRUCTION,
       ...modelArgs('--model', 'claude'),
@@ -47,6 +48,7 @@ const PROVIDERS = {
       '--json-schema', SCHEMA_ARG,
       '--tools', READ_TOOLS,
       '--allowedTools', READ_TOOLS,
+      '--disallowedTools', 'mcp__*',
       '--restricted',
       '--strict-mcp-config',
       '--disable-slash-commands',
