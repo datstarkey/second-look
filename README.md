@@ -69,6 +69,8 @@ It reviews code an agent is about to land, and it stops an agent that is acting 
 /second-look:review commit abc1234
 ```
 
+The review runs in the background as a forked subagent, so you can keep working; its report arrives in the conversation when it finishes. Non-interactive runs (`claude -p`) and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` wait for it instead.
+
 The report also lists every directory, nested ones included, that has a `CLAUDE.md` (or `.claude/CLAUDE.md`) but no `AGENTS.md`, or the other way round, with the `ln -s` command that links the missing file to the existing one. Claude Code reads `CLAUDE.md`; Codex and Antigravity read `AGENTS.md`. Git ignored files are not checked. Windows clones get committed symlinks only with `core.symlinks` enabled.
 
 ## Overriding a block
