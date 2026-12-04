@@ -86,7 +86,9 @@ const prompt = buildPrompt({
   omitted: risk.reviewed ? risk.omitted : [],
 })
 console.log(`Reviewing with: ${providers.map(p => p.name).join(', ')}\n`)
-const results = await runReview({ providers, prompt, cwd: root })
+// The skill runs in the background, so reviewers get longer than in the gate; 540 s stays under the Bash tool's 600 s cap.
+const timeoutMs = Number(process.env.SECOND_LOOK_TIMEOUT ?? 540) * 1000
+const results = await runReview({ providers, prompt, cwd: root, timeoutMs })
 
 for (const r of results) {
   console.log(`## ${r.provider}`)
