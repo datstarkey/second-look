@@ -2,7 +2,7 @@
 
 Adversarial code review for Claude Code. Before Claude runs `git commit`, `git push` or `gh pr create`, other models review the diff and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings.
 
-Reviewers run in parallel: **Codex** (`codex exec`, read-only sandbox), **Antigravity** (Google's `agy` CLI) and **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus). Missing CLIs are skipped.
+Reviewers run in parallel: **Antigravity** (Google's `agy` CLI), **Codex** (`codex exec`, read-only sandbox) and **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus). Missing CLIs are skipped.
 
 ## Install
 
@@ -83,7 +83,7 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `SECOND_LOOK` | on | `off` disables the gate |
-| `SECOND_LOOK_PROVIDERS` | `codex,agy,claude` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings |
+| `SECOND_LOOK_PROVIDERS` | `agy,codex,claude` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings |
 | `SECOND_LOOK_BLOCK_AT` | `2` | `3` blocks on critical findings only |
 | `SECOND_LOOK_MAX_ROUNDS` | `3` | Blocked rounds before the gate asks you instead |
 | `SECOND_LOOK_TIMEOUT` | `900` | Seconds for the whole review, shared by every reviewer and verifier. Keep it under the hook's 960 s limit |
