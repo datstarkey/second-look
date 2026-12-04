@@ -2,7 +2,7 @@
 
 Adversarial code review for Claude Code. Before Claude runs `git commit`, `git push` or `gh pr create`, other models review the diff and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings.
 
-Reviewers run in parallel: **Codex** (`codex exec`, read-only sandbox), **Gemini** (`gemini`, or Antigravity `agy` when Gemini CLI is not installed) and **Claude** (headless `claude -p` on Opus, restricted to read-only tools). Missing CLIs are skipped. The Gemini CLI path is untested.
+Reviewers run in parallel: **Codex** (`codex exec`, read-only sandbox), **Gemini** (`gemini`, or Antigravity `agy` when Gemini CLI is not installed) and **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus). Missing CLIs are skipped. The Gemini CLI path is untested.
 
 ## Install
 
@@ -57,7 +57,7 @@ The gate fails open. A missing CLI, a timeout, unusable output or a hook error n
 
 ### It is a quality gate, not a security boundary
 
-Reviewers can read the repository. Codex runs in a read-only sandbox without network access, and Claude has only file-reading tools. Antigravity runs with rules that deny file writes, shell commands and MCP, but it can still use web search, which has no deny rule; Gemini CLI can also search. Antigravity also saves each conversation, including the diff, under `~/.gemini/antigravity-cli/conversations`.
+Reviewers can read the repository. Codex runs in a read-only sandbox without network access. Claude runs `/code-review` with Claude Code's normal tools under your own permission settings: `git` commands, file reads and subagents are pre-approved, and MCP tools are denied. Your permission settings decide anything else it tries, so text in a reviewed diff could steer it into running commands those settings allow. Antigravity runs with rules that deny file writes, shell commands and MCP, but it can still use web search, which has no deny rule; Gemini CLI can also search. Antigravity also saves each conversation, including the diff, under `~/.gemini/antigravity-cli/conversations`.
 
 It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
 
@@ -95,7 +95,7 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 
 ## Prior art
 
-This plugin follows the review approach of Trail of Bits' [`second-opinion`](https://github.com/trailofbits/skills/tree/main/plugins/second-opinion) skill: one captured patch for every reviewer, read-only reviewers, and an incomplete review is never reported as a clean one. second-look adds the hook gate, the risk triage and the re-review loop.
+This plugin follows the review approach of Trail of Bits' [`second-opinion`](https://github.com/trailofbits/skills/tree/main/plugins/second-opinion) skill: one captured patch for every reviewer, read-only Codex and Antigravity reviewers, and an incomplete review is never reported as a clean one. second-look adds the hook gate, the risk triage and the re-review loop.
 
 ## License
 

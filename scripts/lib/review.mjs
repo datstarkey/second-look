@@ -16,7 +16,6 @@ export const SEVERITY = ['nit', 'minor', 'important', 'critical']
 const CATEGORIES = ['correctness', 'security', 'data-loss', 'concurrency', 'other']
 // Claude last: in the one-reviewer tier it would be Claude reviewing Claude's own work.
 const DEFAULT_PROVIDERS = 'codex,gemini,claude'
-const READ_TOOLS = 'Read,Grep,Glob'
 
 const INSTRUCTION = 'Review the change supplied on stdin. Reply with only the JSON object it describes.'
 const env = name => process.env[`SECOND_LOOK_${name}`]
@@ -36,33 +35,33 @@ const modelArgs = (flag, name) => {
 const PROVIDERS = {
   claude: {
     bin: 'claude',
-    // --tools limits what exists; --allowedTools only pre-approves. --restricted, --strict-mcp-config and
-    // --disable-slash-commands drop command-running tools, the user's MCP servers and skills. Plugins can still
-    // register MCP tools that survive all of those (workbench's run_in_terminal did), so deny mcp__* outright.
+    // The prompt on stdin becomes /code-review's review target. It runs as a forked subagent with Claude Code's
+    // normal tools; git is pre-approved, and plugin-registered MCP tools (workbench's run_in_terminal) are denied.
     args: () => [
-      '-p', INSTRUCTION,
+      '-p', '/code-review medium',
       ...modelArgs('--model', 'claude'),
       // stream-json prints an event per step, which is what the stall check watches.
       '--output-format', 'stream-json',
       '--verbose',
       '--json-schema', SCHEMA_ARG,
-      '--tools', READ_TOOLS,
-      '--allowedTools', READ_TOOLS,
+      '--allowedTools', 'Bash(git *),Read,Grep,Glob,Agent',
       '--disallowedTools', 'mcp__*',
-      '--restricted',
       '--strict-mcp-config',
-      '--disable-slash-commands',
       '--no-session-persistence',
     ],
     streams: true,
+    // The forked /code-review calls StructuredOutput itself, so the top-level result event has no structured_output.
     output: stdout => {
-      const result = stdout
-        .split('\n')
-        .filter(l => l.startsWith('{'))
-        .map(l => JSON.parse(l))
-        .findLast(e => e.type === 'result')
-      if (!result) throw new Error('no result event')
-      return JSON.stringify(result)
+      const events = stdout.split('\n').filter(l => l.startsWith('{')).map(l => JSON.parse(l))
+      const submitted = events
+        .flatMap(e => (e.type === 'assistant' ? e.message.content : []))
+        .findLast(c => c.type === 'tool_use' && c.name === 'StructuredOutput')
+      if (submitted) return JSON.stringify(submitted.input)
+      const result = events.findLast(e => e.type === 'result')
+      if (!result || result.is_error) throw new Error(result ? String(result.result).slice(0, 300) : 'no result event')
+      // About half the time the fork writes the JSON as text instead of calling StructuredOutput. parseReview still
+      // validates it, so prose or an off-schema answer stays an incomplete review.
+      return result.structured_output ? JSON.stringify(result.structured_output) : String(result.result)
     },
   },
   codex: {
