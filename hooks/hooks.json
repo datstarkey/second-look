@@ -8,7 +8,7 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/gate.mjs\"",
-            "timeout": 900
+            "timeout": 960
           }
         ]
       }

@@ -4,7 +4,7 @@ Claude Code plugin. A PreToolUse hook sends the diff of `git commit`, `git push`
 
 ## Layout
 
-- `hooks/hooks.json`: registers `scripts/gate.mjs` on `Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit`, timeout 900 s. The file tools are matched only to stop the agent writing the bypass file.
+- `hooks/hooks.json`: registers `scripts/gate.mjs` on `Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit`, timeout 960 s, which leaves room after the 900 s review budget. The file tools are matched only to stop the agent writing the bypass file.
 - `scripts/gate.mjs`: hook orchestration. It runs parse, capture, dedupe, triage, review, verify and decide.
 - `scripts/review.mjs`: CLI behind `skills/review/SKILL.md`. It prints a markdown report.
 - `scripts/lib/command.mjs`: shell tokenizer and command classifier. It returns the gated target, a chain error, or null.

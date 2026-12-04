@@ -21,6 +21,11 @@ const READ_TOOLS = 'Read,Grep,Glob'
 const INSTRUCTION = 'Review the change supplied on stdin. Reply with only the JSON object it describes.'
 const env = name => process.env[`SECOND_LOOK_${name}`]
 const BLOCK_AT = Number(env('BLOCK_AT') ?? 2)
+// One budget for the whole process, reviewers and verifiers together, so the gate reports before its 960 s hook
+// limit. Set at import, which is when the hook or the skill started.
+const DEADLINE = Date.now() + Number(env('TIMEOUT') ?? 900) * 1000
+// A reviewer that streams progress and then goes quiet this long is treated as stuck.
+const STALL_MS = Number(env('STALL') ?? 180) * 1000
 export const models = () => ({ claude: env('CLAUDE_MODEL') ?? 'opus', codex: env('CODEX_MODEL'), gemini: env('GEMINI_MODEL') })
 const modelArgs = (flag, name) => {
   const model = models()[name]
@@ -36,7 +41,9 @@ const PROVIDERS = {
     args: () => [
       '-p', INSTRUCTION,
       ...modelArgs('--model', 'claude'),
-      '--output-format', 'json',
+      // stream-json prints an event per step, which is what the stall check watches.
+      '--output-format', 'stream-json',
+      '--verbose',
       '--json-schema', SCHEMA_ARG,
       '--tools', READ_TOOLS,
       '--allowedTools', READ_TOOLS,
@@ -45,6 +52,16 @@ const PROVIDERS = {
       '--disable-slash-commands',
       '--no-session-persistence',
     ],
+    streams: true,
+    output: stdout => {
+      const result = stdout
+        .split('\n')
+        .filter(l => l.startsWith('{'))
+        .map(l => JSON.parse(l))
+        .findLast(e => e.type === 'result')
+      if (!result) throw new Error('no result event')
+      return JSON.stringify(result)
+    },
   },
   codex: {
     bin: 'codex',
@@ -76,6 +93,7 @@ const PROVIDERS = {
       '--settings', AGY_SETTINGS,
       ...modelArgs('--model', 'gemini'),
     ],
+    streams: true,
     input: prompt => `${JSON.stringify({ event: 'user', message: { content: `${INSTRUCTION}\n\n${prompt}` } })}\n`,
     output: stdout => {
       const line = stdout.split('\n').find(l => l.startsWith('{"event":"result"'))
@@ -114,7 +132,7 @@ const quoteWin = s => `"${String(s).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)
 // Reviewers must not re-trigger this plugin's own hook if they ever run git.
 const childEnv = () => ({ ...process.env, SECOND_LOOK: 'off' })
 
-function run(path, args, { input, cwd, timeoutMs }) {
+function run(path, args, { input, cwd, timeoutMs, stallMs }) {
   return new Promise(resolve => {
     // npm installs .cmd shims on Windows, which only start through a shell.
     const shim = WIN && /\.(cmd|bat)$/i.test(path)
@@ -124,21 +142,43 @@ function run(path, args, { input, cwd, timeoutMs }) {
     let stdout = ''
     let stderr = ''
     let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
+    let stalled = false
+    const kill = () => {
       if (WIN) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
       else child.kill('SIGKILL')
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      kill()
     }, timeoutMs)
-    child.stdout.on('data', d => (stdout += d))
-    child.stderr.on('data', d => (stderr += d))
+    let idle
+    const alive = () => {
+      if (!stallMs) return
+      clearTimeout(idle)
+      idle = setTimeout(() => {
+        stalled = true
+        kill()
+      }, stallMs)
+    }
+    alive()
+    child.stdout.on('data', d => {
+      stdout += d
+      alive()
+    })
+    child.stderr.on('data', d => {
+      stderr += d
+      alive()
+    })
     child.stdin.on('error', () => {})
     child.on('error', e => {
       clearTimeout(timer)
-      resolve({ code: -1, stdout, stderr: e.message, timedOut })
+      clearTimeout(idle)
+      resolve({ code: -1, stdout, stderr: e.message, timedOut, stalled })
     })
     child.on('close', code => {
       clearTimeout(timer)
-      resolve({ code, stdout, stderr, timedOut })
+      clearTimeout(idle)
+      resolve({ code, stdout, stderr, timedOut, stalled })
     })
     child.stdin.end(input)
   })
@@ -170,14 +210,18 @@ export function parseReview(text) {
   return { findings: data.findings, summary: data.summary }
 }
 
-async function reviewOne({ name, path }, prompt, cwd, timeoutMs) {
+async function reviewOne({ name, path }, prompt, cwd) {
+  const timeoutMs = DEADLINE - Date.now()
+  if (timeoutMs < 1000) return { provider: name, ok: false, error: 'no time left in the review budget' }
   const tmp = mkdtempSync(join(tmpdir(), 'second-look-'))
   const outFile = join(tmp, 'out.json')
   try {
     const provider = PROVIDERS[name]
-    const r = await run(path, provider.args(outFile), { input: provider.input?.(prompt) ?? prompt, cwd, timeoutMs })
+    const stallMs = provider.streams && STALL_MS
+    const r = await run(path, provider.args(outFile), { input: provider.input?.(prompt) ?? prompt, cwd, timeoutMs, stallMs })
     const tail = (r.stderr || r.stdout).trim().slice(-600)
-    if (r.timedOut) return { provider: name, ok: false, error: `timed out after ${timeoutMs / 1000}s` }
+    if (r.stalled) return { provider: name, ok: false, error: `stalled: no output for ${stallMs / 1000}s` }
+    if (r.timedOut) return { provider: name, ok: false, error: `ran out of the review budget after ${Math.round(timeoutMs / 1000)}s` }
     if (r.code !== 0) return { provider: name, ok: false, error: `exit ${r.code}: ${tail}` }
     const text = provider.outFile && existsSync(outFile) ? readFileSync(outFile, 'utf8') : provider.output?.(r.stdout) ?? r.stdout
     return { provider: name, ok: true, ...parseReview(text) }
@@ -188,8 +232,8 @@ async function reviewOne({ name, path }, prompt, cwd, timeoutMs) {
   }
 }
 
-export function runReview({ providers, prompt, cwd, timeoutMs = Number(env('TIMEOUT') ?? 240) * 1000 }) {
-  return Promise.all(providers.map(p => reviewOne(p, prompt, cwd, timeoutMs)))
+export function runReview({ providers, prompt, cwd }) {
+  return Promise.all(providers.map(p => reviewOne(p, prompt, cwd)))
 }
 
 /** A finding blocks only when it is severe and the reviewer stands behind it. */

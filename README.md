@@ -87,7 +87,8 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 | `SECOND_LOOK_PROVIDERS` | `codex,gemini,claude` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings. `gemini` falls back to `agy`; name `agy` to use it directly |
 | `SECOND_LOOK_BLOCK_AT` | `2` | `3` blocks on critical findings only |
 | `SECOND_LOOK_MAX_ROUNDS` | `3` | Blocked rounds before the gate asks you instead |
-| `SECOND_LOOK_TIMEOUT` | `240` in the gate, `540` in `/second-look:review` | Seconds per reviewer. Antigravity often needs more than 240 s on a large diff; the gate's own hook limit is 900 s, and a light-tier review can run two reviewers in turn |
+| `SECOND_LOOK_TIMEOUT` | `900` | Seconds for the whole review, shared by every reviewer and verifier. Keep it under the hook's 960 s limit |
+| `SECOND_LOOK_STALL` | `180` | Seconds without output before a streaming reviewer (Claude, Antigravity) is stopped as stuck |
 | `SECOND_LOOK_CLAUDE_MODEL` | `opus` | Model for the Claude reviewer |
 | `SECOND_LOOK_CODEX_MODEL` | Codex default | Model for Codex |
 | `SECOND_LOOK_GEMINI_MODEL` | CLI default | Model for Gemini or Antigravity |

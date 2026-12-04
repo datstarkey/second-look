@@ -21,7 +21,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" --scope <scope> [--base <ref>] [
 - `--focus`: pass any focus the user named (security, performance, a specific concern).
 - Use the user's arguments: `$ARGUMENTS`. You cannot ask questions: if the scope is unclear, use `uncommitted` and say so in the report.
 
-Set the Bash `timeout` to 600000: reviewers can take several minutes.
+A review can take up to 15 minutes, longer than a Bash call may run. Start the command with `run_in_background: true`, wait for the notification that it finished, then read its output. Do not poll it or start it again.
 
 ## Reporting
 
