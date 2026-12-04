@@ -19,6 +19,15 @@ const git = (cwd, args, input, env) =>
 
 export const repoRoot = cwd => git(cwd, ['rev-parse', '--show-toplevel']).trim()
 
+/** Tracked and untracked, not ignored, files with one of these names in any directory, relative to the root. */
+export const findFiles = (root, names) => [
+  ...new Set(
+    git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...names.map(n => `:(glob)**/${n}`)])
+      .split('\0')
+      .filter(Boolean),
+  ),
+]
+
 /** Path inside the git dir; correct in linked worktrees, where .git is a file. */
 export const gitPath = (cwd, name) => resolvePath(cwd, git(cwd, ['rev-parse', '--git-path', name]).trim())
 

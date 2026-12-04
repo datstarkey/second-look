@@ -26,4 +26,5 @@ Set the Bash `timeout` to 600000: reviewers can take several minutes.
 - Where reviewers agree, say so, but agreement is not proof. Where they disagree, show both.
 - Keep your own assessment separate from the reviewers' findings, and check a finding against the code before calling it real.
 - An `INCOMPLETE` reviewer is a failed review, not a clean one. Report its error.
+- If the report lists missing agent instructions, pass the `ln -s` (or `mklink`) commands on to the user. Do not create the links unless they ask.
 - Do not apply fixes unless the user asks.
