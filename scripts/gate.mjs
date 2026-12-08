@@ -1,11 +1,12 @@
 // PreToolUse hook: reviews what a gh pr create, or a later push to a branch already reviewed, is about to publish.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { basename } from 'node:path'
 import { detect } from './lib/command.mjs'
 import { allBranches, branchRef, captureDiff, commitMessages, defaultBase, ghMergeBase, gitPath, mergeBase, onRemote, prState, rangeCommits, repoRoot, resolveRange, upstreamName } from './lib/diff.mjs'
 import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
 import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
-import { branches, cache, hash, patches, rounds } from './lib/state.mjs'
+import { branches, cache, hash, patches, rounds, tracker } from './lib/state.mjs'
 
 const MAX_ROUNDS = Number(process.env.SECOND_LOOK_MAX_ROUNDS ?? 3)
 const ADVISORY_LIMIT = 5
@@ -16,6 +17,9 @@ const ALLOW_FILE = 'second-look-allow'
 // Branches a pull request puts under review: written only when the hook lets the command run, and pending until gh
 // shows the pull request open, since the user or gh can still stop it. A failed write is reported, never thrown.
 const registrations = []
+// Live status for the status module (hooks/status.tsx), set once a review starts.
+let progress
+
 const register = () => {
   try {
     for (const r of registrations.splice(0)) branches.set(r.key, { base: r.base, pending: true })
@@ -34,6 +38,7 @@ const emit = obj => {
       hookSpecificOutput: { hookEventName: 'PreToolUse', ...obj.hookSpecificOutput, additionalContext: context },
     }
   }
+  progress?.set({ done: true, verdict: obj.systemMessage?.replace(/^second-look: /, '') ?? 'pass' })
   process.stdout.write(JSON.stringify(obj))
   process.exit(0)
 }
@@ -144,8 +149,9 @@ function plan(target, afterPr) {
 async function review(reviewers, args, root) {
   const key = hash([VERSION, reviewers.map(r => r.name), models(), args])
   let results = cache.get(key)
-  if (!results) {
-    results = await runReview({ providers: reviewers, prompt: buildPrompt(args), cwd: root })
+  if (results) for (const r of reviewers) progress?.reviewer(r.name, { state: 'cached' })
+  else {
+    results = await runReview({ providers: reviewers, prompt: buildPrompt(args), cwd: root, progress: progress?.reviewer })
     if (results.every(r => r.ok)) cache.set(key, results)
   }
   return results
@@ -252,6 +258,9 @@ async function main() {
   // An unchanged retry gets the same verdict without a new review or a new round.
   if (round?.diffKey === diffKey) return block(round, true)
 
+  progress = tracker(input.session_id)
+  progress.set({ action, tier: risk.tier, reasons: risk.reasons, repo: basename(root) })
+
   let results = []
   try {
     // The light tier is the first reviewer alone, with no fallback: if it fails, the change goes unreviewed.
@@ -272,6 +281,7 @@ async function main() {
     unverified = findings.filter(isBlocking)
     findings = findings.filter(f => !isBlocking(f))
     for (const verifier of installed.slice(1)) {
+      progress.reviewer(verifier.name, { verifying: true, state: 'running', started: Date.now() })
       const [v] = await review([verifier], { ...args, verify: unverified }, root)
       if (v.ok) {
         findings.push(...collect([v]))

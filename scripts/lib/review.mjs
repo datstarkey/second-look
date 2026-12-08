@@ -30,6 +30,11 @@ const modelArgs = (flag, name) => {
   const model = models()[name]
   return model ? [flag, model] : []
 }
+// A short line naming the tool call a reviewer is making, for the status mod.
+const describe = (tool, input = {}) => {
+  const arg = [input.file_path, input.path, input.Path, input.pattern, input.command, input.description].find(v => typeof v === 'string')
+  return `${tool}${arg ? ` ${arg}` : ''}`.replace(/\s+/g, ' ').slice(0, 100)
+}
 
 // Each provider gets the prompt on stdin and must yield the findings JSON (stdout or outFile).
 const PROVIDERS = {
@@ -50,6 +55,14 @@ const PROVIDERS = {
       '--no-session-persistence',
     ],
     streams: true,
+    activity: {
+      from: 'stdout',
+      parse: line => {
+        const e = JSON.parse(line)
+        const tool = e.type === 'assistant' && e.message.content.findLast(c => c.type === 'tool_use')
+        return tool && describe(tool.name, tool.input)
+      },
+    },
     // The forked /code-review calls StructuredOutput itself, so the top-level result event has no structured_output.
     output: stdout => {
       const events = stdout.split('\n').filter(l => l.startsWith('{')).map(l => JSON.parse(l))
@@ -76,6 +89,11 @@ const PROVIDERS = {
       '-',
     ],
     outFile: true,
+    // codex exec logs each command on stderr as a line after an `exec` line.
+    activity: {
+      from: 'stderr',
+      parse: (line, prev) => prev === 'exec' && describe('exec', { command: line.replace(/^\S+ -lc /, '').replace(/ in \/.*$/, '') }),
+    },
   },
   // Antigravity ignores piped stdin in -p mode, and stream-json mode auto-approves every tool, so the deny rules
   // are what keep it read-only. agy has no rule for search_web, so it can still search.
@@ -91,6 +109,13 @@ const PROVIDERS = {
     ],
     streams: true,
     input: prompt => `${JSON.stringify({ event: 'user', message: { content: `${INSTRUCTION}\n\n${prompt}` } })}\n`,
+    activity: {
+      from: 'stdout',
+      parse: line => {
+        const step = JSON.parse(line).step_update
+        if (step?.state === 'ACTIVE') return step.tool_name ? describe(step.tool_name, step.tool_info?.parameters) : 'thinking'
+      },
+    },
     output: stdout => {
       const line = stdout.split('\n').find(l => l.startsWith('{"event":"result"'))
       if (!line) throw new Error('no result event')
@@ -127,7 +152,7 @@ const quoteWin = s => `"${String(s).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)
 // Reviewers must not re-trigger this plugin's own hook if they ever run git.
 const childEnv = () => ({ ...process.env, SECOND_LOOK: 'off' })
 
-function run(path, args, { input, cwd, timeoutMs, stallMs }) {
+function run(path, args, { input, cwd, timeoutMs, stallMs, onData = () => {} }) {
   return new Promise(resolve => {
     // npm installs .cmd shims on Windows, which only start through a shell.
     const shim = WIN && /\.(cmd|bat)$/i.test(path)
@@ -159,10 +184,12 @@ function run(path, args, { input, cwd, timeoutMs, stallMs }) {
     child.stdout.on('data', d => {
       stdout += d
       alive()
+      onData('stdout', d)
     })
     child.stderr.on('data', d => {
       stderr += d
       alive()
+      onData('stderr', d)
     })
     child.stdin.on('error', () => {})
     child.on('error', e => {
@@ -208,7 +235,24 @@ export function parseReview(text) {
 // The CLIs' own usage and rate limit errors. Checked only on a failed exit, never on review text, which can quote them.
 const LIMIT = /RESOURCE_EXHAUSTED|quota (reached|exceeded)|usage limit|rate[ _]limit[ _](error|reached|exceeded)|429 Too Many Requests/i
 
-async function reviewOne({ name, path }, prompt, cwd) {
+// Calls fn(line, previousLine) for each whole line of a stream; a line it cannot parse is skipped.
+function lines(fn) {
+  let rest = ''
+  let prev = ''
+  return chunk => {
+    const parts = (rest + chunk).split('\n')
+    rest = parts.pop()
+    for (const raw of parts) {
+      const line = raw.trim()
+      try {
+        fn(line, prev)
+      } catch {}
+      prev = line
+    }
+  }
+}
+
+async function attempt({ name, path }, prompt, cwd, onActivity) {
   const timeoutMs = DEADLINE - Date.now()
   if (timeoutMs < 1000) return { provider: name, ok: false, error: 'no time left in the review budget' }
   const tmp = mkdtempSync(join(tmpdir(), 'second-look-'))
@@ -216,7 +260,13 @@ async function reviewOne({ name, path }, prompt, cwd) {
   try {
     const provider = PROVIDERS[name]
     const stallMs = provider.streams && STALL_MS
-    const r = await run(path, provider.args(outFile), { input: provider.input?.(prompt) ?? prompt, cwd, timeoutMs, stallMs })
+    const { from, parse } = provider.activity ?? {}
+    const watch = lines((line, prev) => {
+      const activity = parse?.(line, prev)
+      if (activity) onActivity(activity)
+    })
+    const onData = (stream, d) => stream === from && watch(d)
+    const r = await run(path, provider.args(outFile), { input: provider.input?.(prompt) ?? prompt, cwd, timeoutMs, stallMs, onData })
     const tail = (r.stderr || r.stdout).trim().slice(-600)
     if (r.stalled) return { provider: name, ok: false, error: `stalled: no output for ${stallMs / 1000}s` }
     if (r.timedOut) return { provider: name, ok: false, error: `ran out of the review budget after ${Math.round(timeoutMs / 1000)}s` }
@@ -230,8 +280,17 @@ async function reviewOne({ name, path }, prompt, cwd) {
   }
 }
 
-export function runReview({ providers, prompt, cwd }) {
-  return Promise.all(providers.map(p => reviewOne(p, prompt, cwd)))
+// progress(name, patch) hears each reviewer start, what it is doing, and how it ended.
+async function reviewOne(provider, prompt, cwd, progress) {
+  progress(provider.name, { state: 'running', started: Date.now() })
+  const r = await attempt(provider, prompt, cwd, activity => progress(provider.name, { activity }))
+  const end = r.ok ? { state: 'done', findings: r.findings.length } : { state: 'failed', error: r.error.slice(0, 200) }
+  progress(provider.name, { ...end, ended: Date.now() })
+  return r
+}
+
+export function runReview({ providers, prompt, cwd, progress = () => {} }) {
+  return Promise.all(providers.map(p => reviewOne(p, prompt, cwd, progress)))
 }
 
 /** A finding blocks only when it is severe and the reviewer stands behind it. */
