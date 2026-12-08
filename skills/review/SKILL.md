@@ -1,6 +1,6 @@
 ---
 name: review
-description: Run an adversarial code review of local changes with external models (Claude Opus, Codex, Antigravity) in parallel. Use when the user asks for a second look, second opinion, adversarial review, cross-model review, or a codex/agy review of uncommitted changes, a branch, or a commit.
+description: Run an adversarial code review of local changes with external models (Claude Opus, Antigravity, Codex) in parallel. Use when the user asks for a second look, second opinion, adversarial review, cross-model review, or a codex/agy review of uncommitted changes, a branch, or a commit.
 argument-hint: "[uncommitted|staged|branch [base]|commit <sha>] [focus]"
 allowed-tools: Bash(node:*) Read Grep Glob
 context: fork
