@@ -64,6 +64,21 @@ export function upstreamName(cwd, head = 'HEAD') {
   }
 }
 
+/** The base gh pr create uses for a branch when --base is not given, from `branch.<name>.gh-merge-base`, or null. */
+export function ghMergeBase(cwd, branch) {
+  try {
+    return git(cwd, ['config', '--get', `branch.${branch}.gh-merge-base`]).trim() || null
+  } catch {
+    return null
+  }
+}
+
+/** The branch name of the default base that resolveRange picks, or null. */
+export function defaultBase(cwd) {
+  const ref = firstResolvedRef(cwd, DEFAULT_BASES)
+  return ref && (ref === 'refs/remotes/origin/HEAD' ? git(cwd, ['symbolic-ref', ref]).trim() : ref).replace(/^(refs\/remotes\/)?origin\//, '')
+}
+
 /** The commit a branch diff starts from, which a tip's review covers; '' when the two share no history. */
 export function mergeBase(cwd, base, head) {
   try {
@@ -102,13 +117,15 @@ export function prExists(cwd, branch) {
 export const onRemote = (cwd, sha) => Boolean(git(cwd, ['branch', '-r', '--contains', sha]).trim())
 
 const firstResolved = (cwd, refs) => refs.reduce((hit, ref) => hit ?? resolve(cwd, ref), null)
+const firstResolvedRef = (cwd, refs) => refs.find(ref => resolve(cwd, ref))
+const DEFAULT_BASES = ['refs/remotes/origin/HEAD', 'origin/main', 'origin/master']
 
 /** Base/head commits for a branch-scoped target: explicit base, then the remote default branch. */
 export function resolveRange(cwd, { base, head = 'HEAD' }) {
   const headSha = mustResolve(cwd, head, 'head')
   const baseSha = base
     ? mustResolve(cwd, base, 'base')
-    : firstResolved(cwd, ['refs/remotes/origin/HEAD', 'origin/main', 'origin/master'])
+    : firstResolved(cwd, DEFAULT_BASES)
   if (!baseSha) throw new Error('No base branch found: pass a base, or run `git remote set-head origin -a`')
   return { base: baseSha, head: headSha }
 }

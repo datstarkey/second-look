@@ -205,6 +205,9 @@ export function parseReview(text) {
   return { findings: data.findings, summary: data.summary }
 }
 
+// The CLIs' own usage and rate limit errors. Checked only on a failed exit, never on review text, which can quote them.
+const LIMIT = /RESOURCE_EXHAUSTED|quota (reached|exceeded)|usage limit|rate[ _]limit[ _](error|reached|exceeded)|429 Too Many Requests/i
+
 async function reviewOne({ name, path }, prompt, cwd) {
   const timeoutMs = DEADLINE - Date.now()
   if (timeoutMs < 1000) return { provider: name, ok: false, error: 'no time left in the review budget' }
@@ -217,7 +220,7 @@ async function reviewOne({ name, path }, prompt, cwd) {
     const tail = (r.stderr || r.stdout).trim().slice(-600)
     if (r.stalled) return { provider: name, ok: false, error: `stalled: no output for ${stallMs / 1000}s` }
     if (r.timedOut) return { provider: name, ok: false, error: `ran out of the review budget after ${Math.round(timeoutMs / 1000)}s` }
-    if (r.code !== 0) return { provider: name, ok: false, error: `exit ${r.code}: ${tail}` }
+    if (r.code !== 0) return { provider: name, ok: false, limited: LIMIT.test(tail), error: `exit ${r.code}: ${tail}` }
     const text = provider.outFile && existsSync(outFile) ? readFileSync(outFile, 'utf8') : provider.output?.(r.stdout) ?? r.stdout
     return { provider: name, ok: true, ...parseReview(text) }
   } catch (e) {

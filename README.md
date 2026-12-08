@@ -25,7 +25,7 @@ Requires Node.js 18 or later and git.
 
 1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `gh pr create` and `git push`, including through `cd`, `git -C`, env-var prefixes, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes, quoted text and heredoc bodies. `git commit` is never gated.
 2. **Decide what needs review.**
-   - Pull request: the whole branch, against `--base` or the remote default branch.
+   - Pull request: the whole branch, against `--base`, the branch's `gh-merge-base`, or the remote default branch, as `gh` picks it.
    - Push: nothing, unless the remote branch it updates (the `dst` of `src:dst`, else the source branch or the branch it tracks) has been through a review, or a `gh pr create` comes before it in the same command. Then only the commits after the newest reviewed one. If those include a merge commit, the whole branch is reviewed again instead, so the merged branch's own changes stay out of the diff. `--delete`, `--dry-run` and `git push --tags` with no branch are never reviewed.
    - Nothing is reviewed when every commit in the range already has a settled review.
 3. **Insist on a reviewable command.** Redirections (`2>&1`, `> log`) and `#` comments are ignored. For a pull request, or a push that needs review, the gate asks Claude to split the command when:
@@ -35,7 +35,7 @@ Requires Node.js 18 or later and git.
    A push that names several refs, uses a `*` refspec, `--all` or `--mirror`, is denied when one of those branches is under review.
 4. **Triage**, deterministically and with no model call:
    - **skip:** only styles, docs, assets or lockfiles changed. No review, so a CSS tweak costs nothing. Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) are never skipped.
-   - **light:** ordinary code. The first available reviewer checks it. If it would block, the next installed reviewer must confirm the findings first. If none can, the findings are passed on as advice and do not block.
+   - **light:** ordinary code. The first available reviewer checks it; if it fails, the next one takes over. If it would block, the next installed reviewer must confirm the findings first. If none can, the findings are passed on as advice and do not block.
    - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files, or more than 300 changed code lines. Every reviewer checks it in parallel.
    - Skip-class files that ride along with code are left out of what reviewers see, and are listed as omitted.
 5. **Review.** Every finding must name a concrete failure scenario. It also carries a category (`correctness`, `security`, `data-loss`, `concurrency`, `other`), a severity from `0` nit to `3` critical, and a confidence.
@@ -49,7 +49,7 @@ Requires Node.js 18 or later and git.
 
 Each review is remembered on the tip commit it reviewed, by exact content: the tree ids before and after that commit, which cover the whole branch state. The next push reviews only the commits after the newest remembered tip. Commits under a tip are not remembered on their own, so moving the branch back to one of them is reviewed again. A remembered pass stops counting if its findings would block under the current `SECOND_LOOK_BLOCK_AT`, or if its blocking findings were never confirmed; the next push or pull request reviews it again. `gh pr create` also remembers the branch and its `--base`, and later pushes are reviewed against that base. A tip's review is tied to the merge base it was reviewed from, so it is not reused against another base. A reviewed branch is also remembered by name, so after a rebase or an amend, which change every fingerprint, its next push reviews the whole branch. After you have been asked about a change at the round cap, the gate treats your answer as unknown until it can see it: the push reached the remote, or `gh` reports the pull request. Until then, publishing the same tip asks again, and newer commits on top get a review of the whole branch that rechecks the earlier findings. Records from before 0.5.0 are ignored.
 
-The gate fails open. A missing CLI, a timeout, unusable output or a hook error never blocks your work. You see a `second-look: NOT reviewed` message, and Claude is told to say so.
+The gate fails open. A missing CLI, a timeout, unusable output or a hook error never blocks your work. You see a `second-look: NOT reviewed` message, and Claude is told to say so. A reviewer that has hit its usage or rate limit is skipped without a message while another reviewer succeeds; only when none does is the change reported as not reviewed.
 
 ### It is a quality gate, not a security boundary
 

@@ -1,7 +1,7 @@
 // PreToolUse hook: reviews what a gh pr create, or a later push to a branch already reviewed, is about to publish.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { detect } from './lib/command.mjs'
-import { branchRef, captureDiff, commitMessages, gitPath, allBranches, mergeBase, onRemote, prExists, rangeCommits, repoRoot, resolveRange, upstreamName } from './lib/diff.mjs'
+import { allBranches, branchRef, captureDiff, commitMessages, defaultBase, ghMergeBase, gitPath, mergeBase, onRemote, prExists, rangeCommits, repoRoot, resolveRange, upstreamName } from './lib/diff.mjs'
 import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
 import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
@@ -9,6 +9,8 @@ import { branches, cache, hash, patches, rounds } from './lib/state.mjs'
 
 const MAX_ROUNDS = Number(process.env.SECOND_LOOK_MAX_ROUNDS ?? 3)
 const ADVISORY_LIMIT = 5
+// A reviewer out of usage or rate limited, which its CLI reported on exit.
+const limited = r => !r.ok && r.limited
 const ALLOW_FILE = 'second-look-allow'
 
 const emit = obj => {
@@ -63,7 +65,10 @@ function plan(target, afterPr) {
   const savedFor = ref => ref && branches.get(hash(ref.id))
   // Any name the branch goes by: the source, its upstream, and for a push the `dst` of `src:dst`. Matching on any of
   // them can gate an unusual push that did not need it, but never lets one through that did.
-  const names = (src = 'HEAD', dst) => [branchRef(root, src), branchRef(root, src, upstreamName(root, src)), dst && branchRef(root, src, dst)].filter(Boolean)
+  const names = (src = 'HEAD', dst) => {
+    const upstream = upstreamName(root, src)
+    return [branchRef(root, src), upstream && branchRef(root, src, upstream), dst && branchRef(root, src, dst)].filter(Boolean)
+  }
   // Several branches at once cannot be reviewed as one diff: refused only when one of them is under review.
   if (target.every || target.refs) {
     const refs = target.every ? allBranches(root).map(n => branchRef(root, n, n)) : target.refs.flatMap(r => names(r.src, r.dst))
@@ -76,8 +81,15 @@ function plan(target, afterPr) {
   if (push && !saved && !afterPr) return null
   // An earlier step in the same command, such as a commit or a fetch, changes what lands or the range itself.
   if (target.before) return { target, stale: true }
-  if (!push) found.forEach(r => branches.set(hash(r.id), { base: target.base }))
-  const branch = resolveRange(root, push ? { head: target.head, base: saved?.base } : target)
+  // As gh does: --base, then the branch's configured gh-merge-base, then the default branch.
+  const merged = !push && !target.base && ref && ghMergeBase(root, ref.name)
+  const base = push ? saved?.base : (target.base ?? (merged ? `origin/${merged}` : undefined))
+  if (!push) {
+    // Never the pull request's own base: a branch made from it tracks it, which would put every such branch under review.
+    const baseName = base?.replace(/^origin\//, '') ?? defaultBase(root)
+    for (const r of found) if (r.name !== baseName) branches.set(hash(r.id), { base })
+  }
+  const branch = resolveRange(root, { head: target.head, base })
   const commits = rangeCommits(root, branch)
   const scope = mergeBase(root, branch.base, branch.head)
   const records = commits.map(c => patches.get(tipKey(c, scope)))
@@ -175,7 +187,6 @@ async function main() {
 
   const { found: installed, missing } = resolveProviders()
   if (!installed.length) return unreviewed(action, `no reviewer CLI installed (${missing.join(', ')})`)
-  const reviewers = risk.tier === 'light' ? installed.slice(0, 1) : installed
 
   const intent = commitMessages(root, range)
   const roundId = hash([input.session_id, root])
@@ -212,24 +223,32 @@ async function main() {
   // An unchanged retry gets the same verdict without a new review or a new round.
   if (round?.diffKey === diffKey) return block(round, true)
 
-  let results
+  let results = []
   try {
-    results = await review(reviewers, args, root)
+    if (risk.tier === 'full') results = await review(installed, args, root)
+    // The light tier needs one reviewer: if one fails, for example on a usage limit, the next one takes over.
+    else {
+      for (const reviewer of installed) {
+        results.push(...(await review([reviewer], args, root)))
+        if (results.at(-1).ok) break
+      }
+    }
   } catch (e) {
     if (e instanceof DiffTooLarge) return ask(`too large to review`, `second-look could not review this ${action}: ${e.message}.`)
     throw e
   }
   let findings = collect(results)
   const done = results.filter(r => r.ok).map(r => r.provider)
-  const failed = results.filter(r => !r.ok).map(r => `${r.provider} failed: ${r.error}`)
-  if (!done.length) return unreviewed(action, failed.join(' | '))
+  // A reviewer out of usage is skipped quietly; other failures are reported.
+  const failed = results.filter(r => !r.ok && !limited(r)).map(r => `${r.provider} failed: ${r.error}`)
+  if (!done.length) return unreviewed(action, results.map(r => `${r.provider} failed: ${r.error}`).join(' | '))
 
   // One reviewer is not enough to block: another must confirm. If none can, the claims become advice.
   let unverified = []
   if (risk.tier === 'light' && findings.some(isBlocking)) {
     unverified = findings.filter(isBlocking)
     findings = findings.filter(f => !isBlocking(f))
-    for (const verifier of installed.slice(1)) {
+    for (const verifier of installed.slice(installed.findIndex(r => r.name === done[0]) + 1)) {
       const [v] = await review([verifier], { ...args, verify: unverified }, root)
       if (v.ok) {
         findings.push(...collect([v]))
@@ -237,7 +256,7 @@ async function main() {
         unverified = []
         break
       }
-      failed.push(`${verifier.name} verification failed: ${v.error}`)
+      if (!limited(v)) failed.push(`${verifier.name} verification failed: ${v.error}`)
     }
     if (unverified.length) failed.push('no second reviewer confirmed the blocking findings, so they are advice only')
   }
