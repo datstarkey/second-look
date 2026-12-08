@@ -82,7 +82,8 @@ function plan(target, afterPr) {
   // An earlier step in the same command, such as a commit or a fetch, changes what lands or the range itself.
   if (target.before) return { target, stale: true }
   // As gh does: --base, then the branch's configured gh-merge-base, then the default branch.
-  const merged = !push && !target.base && ref && ghMergeBase(root, ref.name)
+  const head = found[0]
+  const merged = !push && !target.base && head && ghMergeBase(root, head.name)
   const base = push ? saved?.base : (target.base ?? (merged ? `origin/${merged}` : undefined))
   if (!push) {
     // Never the pull request's own base: a branch made from it tracks it, which would put every such branch under review.
