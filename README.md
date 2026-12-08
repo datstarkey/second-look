@@ -39,6 +39,8 @@ Requires Node.js 18 or later, git and the GitHub CLI. Then install the reviewer 
    - anything other than `cd`, `git add/status/diff/log/fetch` or another push runs before it (`git commit -m x && git push`), including a bare redirection such as `> file`, because the reviewed diff would not be the one that lands;
    - a second reviewable push or pull request follows in the same command.
 
+   It also asks for a split when an earlier step creates the repository, which the gate cannot read yet (`git init`, `git clone`, `git worktree add`), even for a push that may not need review.
+
    A push that names several refs, uses a `*` refspec, `--all` or `--mirror`, is denied when one of those branches is under review.
 4. **Triage**, deterministically and with no model call:
    - **skip:** only styles, docs, assets or lockfiles changed. No review, so a CSS tweak costs nothing. Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) are never skipped.

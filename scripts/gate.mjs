@@ -51,6 +51,12 @@ const pass = (message, context) =>
 const unreviewed = (action, why) =>
   pass(`NOT reviewed: ${why}`, `second-look did not review this ${action}: ${why}. Tell the user it was not reviewed.`)
 const deny = (message, reason) => emit({ systemMessage: `second-look: ${message}`, hookSpecificOutput: output('deny', reason) })
+const split = ({ action, before }) =>
+  deny(
+    'asked Claude to split the command so the reviewed diff is what lands',
+    `This command runs \`${before}\` before the ${action}, so second-look cannot see what will actually land. ` +
+      `Run the earlier steps first, then run the ${action} on its own (\`cd\`, \`git add\` and \`git push\` may precede it).`,
+  )
 const ask = (message, reason) =>
   emit({
     systemMessage: `second-look: ${message}`,
@@ -170,7 +176,8 @@ async function main() {
       const p = plan(target, afterPr)
       if (p && (p.stale || p.multi || p.asked || p.diff.trim())) plans.push(p)
     } catch (e) {
-      failures.push({ target, why: `could not capture the diff: ${e.message}` })
+      const why = existsSync(target.cwd) ? `could not capture the diff: ${e.message}` : `${target.cwd} does not exist`
+      failures.push({ target, why })
     }
     afterPr ||= target.action !== 'push'
   }
@@ -180,7 +187,8 @@ async function main() {
       `This command would ${[...plans, ...failures].map(p => p.target.action).join(' and ')}. second-look reviews one at a time. Run them as separate commands.`,
     )
   }
-  if (failures.length) return unreviewed(failures[0].target.action, failures[0].why)
+  // An earlier step may be what creates or changes the repository, as with \`git worktree add\` or \`git init\`.
+  if (failures.length) return failures[0].target.before ? split(failures[0].target) : unreviewed(failures[0].target.action, failures[0].why)
   if (!plans.length) return emit({})
   const [{ target, root, scope, range, tip, diff, asked, previous, multi }] = plans
   if (multi) {
@@ -189,14 +197,8 @@ async function main() {
       'Push one branch per command, for example `git push origin <branch>`, so second-look can review what it lands.',
     )
   }
-  const { action, before } = target
-  if (before) {
-    return deny(
-      'asked Claude to split the command so the reviewed diff is what lands',
-      `This command runs \`${before}\` before the ${action}, so second-look cannot see what will actually land. ` +
-        `Run the earlier steps first, then run the ${action} on its own (\`cd\`, \`git add\` and \`git push\` may precede it).`,
-    )
-  }
+  const { action } = target
+  if (target.before) return split(target)
   if (asked) {
     // Re-recorded for this action, so approving this push gives the next one a baseline.
     patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked))
