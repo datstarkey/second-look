@@ -1,6 +1,6 @@
 # second-look
 
-Adversarial code review for Claude Code. Before Claude runs `git commit`, `git push` or `gh pr create`, other models review the diff and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings.
+Adversarial code review for Claude Code. Before Claude opens a pull request with `gh pr create`, other models review the branch and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings. Once a branch has been reviewed, each later `git push` to it is reviewed too, for the commits it adds. Commits, and pushes of a branch that has not been through a pull request review, are never gated.
 
 Reviewers run in parallel: **Antigravity** (Google's `agy` CLI), **Codex** (`codex exec`, read-only sandbox) and **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus). Missing CLIs are skipped.
 
@@ -23,19 +23,16 @@ Requires Node.js 18 or later and git.
 
 ## How the gate works
 
-1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `git commit`, `git push` and `gh pr create`, including through `cd`, `git -C`, env-var prefixes, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes such as `git commit-graph`, quoted text and heredoc bodies.
-2. **Insist on a reviewable command.** Redirections (`2>&1`, `> log`) and `#` comments are ignored. The gate asks Claude to split the command when:
-   - anything other than `cd` or `git add/status/diff/log` runs before the commit (`bun run gen && git commit`), including a bare redirection such as `> file`, an interactive `git add -p`, or a `git add` in another worktree;
-   - staging in the same command would run a clean filter such as Git LFS on a changed file, which the gate will not run before you approve;
-   - the commit uses `-p`, `--interactive` or `--pathspec-from-file`;
-   - a second commit, push or pull request follows the first, except one push directly after a commit;
-   - a push names several branches, or uses `--all` or `--mirror`.
+1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `gh pr create` and `git push`, including through `cd`, `git -C`, env-var prefixes, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes, quoted text and heredoc bodies. `git commit` is never gated.
+2. **Decide what needs review.**
+   - Pull request: the whole branch, against `--base` or the remote default branch.
+   - Push: nothing, unless the branch has been through a review, or a `gh pr create` comes before it in the same command. Then only the commits after the newest reviewed one. If those include a merge commit, the whole branch is reviewed again instead, so the merged branch's own changes stay out of the diff. `--delete`, `--dry-run` and `git push --tags` with no branch are never reviewed.
+   - Nothing is reviewed when every commit in the range already has a settled review.
+3. **Insist on a reviewable command.** Redirections (`2>&1`, `> log`) and `#` comments are ignored. For a pull request, or a push that needs review, the gate asks Claude to split the command when:
+   - anything other than `cd`, `git add/status/diff/log/fetch` or another push runs before it (`git commit -m x && git push`), including a bare redirection such as `> file`, because the reviewed diff would not be the one that lands;
+   - a second reviewable push or pull request follows in the same command.
 
-   Otherwise the reviewed diff would not be the one that lands.
-3. **Capture exactly what lands.**
-   - Commit: the gate copies the index, replays on the copy any `git add` from the same command, plus `-a`, `--include` or the commit's pathspecs, and diffs the result. As in git, `git commit -- <paths>` takes only paths git already tracks. That is exactly what the commit records; the real index is not touched. `--amend` diffs against `HEAD~1`.
-   - Push: the pushed ref against the remote branch it updates, then its upstream, then the remote default branch. `--delete`, `--dry-run` and `git push --tags` with no branch are not reviewed.
-   - PR: the branch against `--base`, or the remote default branch.
+   A push that names several branches, or uses `--all` or `--mirror`, is always denied.
 4. **Triage**, deterministically and with no model call:
    - **skip:** only styles, docs, assets or lockfiles changed. No review, so a CSS tweak costs nothing. Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) are never skipped.
    - **light:** ordinary code. The first available reviewer checks it. If it would block, the next installed reviewer must confirm the findings first. If none can, the findings are passed on as advice and do not block.
@@ -50,7 +47,7 @@ Requires Node.js 18 or later and git.
 7. **Re-review.** The next attempt is reviewed against the previous findings: reviewers check whether each is fixed, and raise new findings on untouched lines only at severity 3. Retrying an unchanged diff returns the same verdict without a new review or a new round.
 8. **Hand over.** After `SECOND_LOOK_MAX_ROUNDS` blocked rounds, the gate stops blocking and asks you, through Claude Code's permission prompt with the findings attached.
 
-A commit that passed review, or that you approved, is remembered by its exact content: the tree ids before and after it. A later `git push` or `gh pr create` that lands only such commits is not reviewed again. A remembered pass is dropped if its findings would block under the current `SECOND_LOOK_BLOCK_AT`, or if its blocking findings were never confirmed. `git commit && git push` in one command is allowed only when the push would land nothing unreviewed.
+Each review is remembered on the tip commit it reviewed, by exact content: the tree ids before and after that commit, which cover the whole branch state. The next push reviews only the commits after the newest remembered tip. Commits under a tip are not remembered on their own, so moving the branch back to one of them is reviewed again. A remembered pass stops counting if its findings would block under the current `SECOND_LOOK_BLOCK_AT`, or if its blocking findings were never confirmed; the next push or pull request reviews it again. `gh pr create` also remembers the branch and its `--base`, and later pushes are reviewed against that base. A reviewed branch is also remembered by name, so after a rebase or an amend, which change every fingerprint, its next push reviews the whole branch. After you have been asked about a change at the round cap, the gate treats your answer as unknown until it can see it: the push reached the remote, or `gh` reports the pull request. Until then, publishing the same tip asks again, and newer commits on top get a review of the whole branch that rechecks the earlier findings. Records from before 0.5.0 are ignored.
 
 The gate fails open. A missing CLI, a timeout, unusable output or a hook error never blocks your work. You see a `second-look: NOT reviewed` message, and Claude is told to say so.
 
@@ -58,7 +55,7 @@ The gate fails open. A missing CLI, a timeout, unusable output or a hook error n
 
 Reviewers can read the repository. Codex runs in a read-only sandbox without network access. Claude runs `/code-review` with Claude Code's normal tools under your own permission settings: `git` commands, file reads and subagents are pre-approved, and MCP tools are denied. Your permission settings decide anything else it tries, so text in a reviewed diff could steer it into running commands those settings allow. Antigravity runs with rules that deny file writes, shell commands and MCP, but it can still use web search, which has no deny rule; Antigravity also saves each conversation, including the diff, under `~/.gemini/antigravity-cli/conversations`.
 
-It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
+It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: pushes of a branch before its pull request, `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
 
 ## Manual review
 

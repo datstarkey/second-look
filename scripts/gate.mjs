@@ -1,11 +1,11 @@
-// PreToolUse hook: reviews the diff a git commit / git push / gh pr create is about to land.
+// PreToolUse hook: reviews what a gh pr create, or a later push to a branch already reviewed, is about to publish.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { detect } from './lib/command.mjs'
-import { captureCommit, captureDiff, commitFingerprints, commitMessages, gitPath, replayProblem, repoRoot, resolveRange } from './lib/diff.mjs'
+import { branchRef, captureDiff, commitMessages, gitPath, onRemote, prExists, rangeCommits, repoRoot, resolveRange } from './lib/diff.mjs'
 import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
 import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
-import { cache, hash, patches, rounds } from './lib/state.mjs'
+import { branches, cache, hash, patches, rounds } from './lib/state.mjs'
 
 const MAX_ROUNDS = Number(process.env.SECOND_LOOK_MAX_ROUNDS ?? 3)
 const ADVISORY_LIMIT = 5
@@ -37,7 +37,52 @@ const ask = (message, reason) =>
 
 // A pass counts only while its stored findings still pass under the current SECOND_LOOK_BLOCK_AT.
 const settled = entry => entry?.status === 'asked' || (entry?.status === 'passed' && !entry.findings?.some(isBlocking))
-const isReviewed = fingerprint => settled(patches.get(hash(fingerprint)))
+// 'tip' versions the key: records from 0.4 covered one commit's diff, not a whole branch state.
+const tipKey = commit => hash(['tip', commit.fingerprint])
+const record = commit => patches.get(tipKey(commit))
+// A hand-over is stored before the user answers, so it may have been refused. A push hand-over counts as approved
+// once its tip reaches a remote, if it was not there already, as it usually is before gh pr create. A pull request
+// hand-over counts as approved once gh knows a pull request from the branch.
+const askedEntry = (root, tip, action, findings) => ({
+  status: 'asked',
+  findings,
+  via: action,
+  approvable: action === 'push' && !onRemote(root, tip.sha),
+})
+const approved = (root, entry, sha, ref) =>
+  entry.via === 'push' ? entry.approvable && onRemote(root, sha) : Boolean(ref && prExists(root, ref.name))
+
+/**
+ * What a target publishes that still needs review, or null. A pull request covers its whole branch and puts the
+ * branch under review. A push is reviewed only for a branch under review, or after a pull request in the same
+ * command, and then only for the commits after the newest reviewed tip.
+ */
+function plan(target, afterPr) {
+  const root = repoRoot(target.cwd)
+  const push = target.action === 'push'
+  const ref = branchRef(root, target.head)
+  const branchKey = ref && hash(ref.id)
+  const saved = branchKey && branches.get(branchKey)
+  if (push && !saved && !afterPr) return null
+  if (!push && branchKey) branches.set(branchKey, { base: target.base })
+  const branch = resolveRange(root, push ? { head: target.head, base: saved?.base } : target)
+  const commits = rangeCommits(root, branch)
+  const records = commits.map(record)
+  // An earlier step in the same command, such as a commit, changes what lands after this diff would be taken.
+  if (target.before) return { target, stale: true }
+  // A record covers the whole tree of the tip it was made on, so the newest settled one is the baseline.
+  const newest = records.findIndex(settled)
+  const baseline = records[newest]
+  // An unapproved hand-over is asked again when unchanged. With newer commits it is no baseline: the whole branch
+  // is reviewed with its findings as the previous round, so a fix is checked and an unfixed finding comes back.
+  const pending = baseline?.status === 'asked' && !approved(root, baseline, commits[newest].sha, ref)
+  if (newest === 0) return pending ? { target, root, branchKey, tip: commits[0], asked: baseline.findings } : null
+  // Commits after a merge would bring the merged branch's changes into the diff, so the whole branch is reviewed.
+  const incremental = push && newest > 0 && !pending && !commits.slice(0, newest).some(c => c.merge)
+  const range = incremental ? { base: commits[newest].sha, head: branch.head } : branch
+  const { diff } = captureDiff(root, { scope: 'branch', ...range })
+  return { target, root, branchKey, range, tip: commits[0], diff, previous: pending ? baseline.findings : undefined }
+}
 
 async function review(reviewers, args, root) {
   const key = hash([VERSION, reviewers.map(r => r.name), models(), args])
@@ -66,71 +111,62 @@ async function main() {
   const found = detect(ti.command ?? '', { cwd: input.cwd ?? process.cwd(), ps: tool === 'PowerShell' })
   if (!found) return
   if (found.error) return deny('asked Claude to split the command so the reviewed diff is what lands', found.error)
-  const { target, then } = found
-  const { action } = target
 
-  let root
-  try {
-    root = repoRoot(target.cwd)
-  } catch {
-    return unreviewed(action, `${target.cwd} is not inside a git repository`)
-  }
-
-  const problem = target.kind === 'commit' && replayProblem(root, target.steps)
-  if (problem) return deny('asked Claude to stage separately so the reviewed diff is what lands', problem)
-
-  let diff, range, fingerprint
-  try {
-    ;({ diff, range, fingerprint } = target.kind === 'commit' ? captureCommit(root, target) : captureDiff(root, target))
-  } catch (e) {
-    return unreviewed(action, `could not capture the diff: ${e.message}`)
-  }
-  if (!diff.trim()) return
-
-  const pid = fingerprint && hash(fingerprint)
-
-  // `git commit && git push`: the push also lands older commits, which must already have been reviewed.
-  const finish = (message, context) => {
-    if (then) {
-      let ok = false
-      try {
-        ok = commitFingerprints(root, resolveRange(root, then)).every(isReviewed)
-      } catch {}
-      if (!ok) {
-        return deny(
-          'commit is fine; asked Claude to push separately',
-          `second-look cleared the commit, but the ${then.action} also lands earlier commits it has not reviewed. ` +
-            `Run the commit on its own, then the ${then.action} on its own.`,
-        )
-      }
+  const plans = []
+  const failures = []
+  let afterPr = false
+  for (const target of found.targets) {
+    try {
+      const p = plan(target, afterPr)
+      if (p && (p.stale || p.asked || p.diff.trim())) plans.push(p)
+    } catch (e) {
+      failures.push({ target, why: `could not capture the diff: ${e.message}` })
     }
-    return pass(message, context)
+    afterPr ||= target.action !== 'push'
   }
-
-  const known = pid && patches.get(pid)
-  if (known?.status === 'passed' && settled(known)) return finish()
-  if (known?.status === 'asked') return ask('same change you were asked about before', formatFindings(known.findings))
-  if (range) {
-    const ids = commitFingerprints(root, range)
-    if (ids.length && ids.every(isReviewed)) return pass(`all ${ids.length} commit(s) were reviewed at commit time`)
+  if (plans.length + failures.length > 1) {
+    return deny(
+      'asked Claude to split the command so each publish is reviewed',
+      `This command would ${[...plans, ...failures].map(p => p.target.action).join(' and ')}. second-look reviews one at a time. Run them as separate commands.`,
+    )
+  }
+  if (failures.length) return unreviewed(failures[0].target.action, failures[0].why)
+  if (!plans.length) return
+  const [{ target, root, branchKey, range, tip, diff, asked, previous }] = plans
+  const { action, before } = target
+  if (before) {
+    return deny(
+      'asked Claude to split the command so the reviewed diff is what lands',
+      `This command runs \`${before}\` before the ${action}, so second-look cannot see what will actually land. ` +
+        `Run the earlier steps first, then run the ${action} on its own (\`cd\`, \`git add\` and \`git push\` may precede it).`,
+    )
+  }
+  if (asked) {
+    // Re-recorded for this action, so approving this push gives the next one a baseline.
+    patches.set(tipKey(tip), askedEntry(root, tip, action, asked))
+    return ask('same change you were asked about before', formatFindings(asked))
+  }
+  const settle = entry => {
+    if (tip) patches.set(tipKey(tip), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings) : entry)
+    if (branchKey && !branches.get(branchKey)) branches.set(branchKey, {})
   }
 
   const risk = assessRisk(diff)
   if (risk.tier === 'skip') {
-    if (pid) patches.set(pid, { status: 'passed', findings: [] })
-    return finish(`no review needed (${risk.reasons.join('; ')})`)
+    settle({ status: 'passed', findings: [] })
+    return pass(`no review needed (${risk.reasons.join('; ')})`)
   }
 
   const { found: installed, missing } = resolveProviders()
   if (!installed.length) return unreviewed(action, `no reviewer CLI installed (${missing.join(', ')})`)
   const reviewers = risk.tier === 'light' ? installed.slice(0, 1) : installed
 
-  const intent = target.kind === 'commit' ? target.intent : commitMessages(root, range)
+  const intent = commitMessages(root, range)
   const roundId = hash([input.session_id, root])
   const round = rounds.get(roundId)
   // Code only: rewording the commit message is not a fix attempt.
   const diffKey = hash(risk.reviewed)
-  const args = { diff: risk.reviewed, root, action, intent, omitted: risk.omitted, previous: round?.findings }
+  const args = { diff: risk.reviewed, root, action, intent, omitted: risk.omitted, previous: round?.findings ?? previous }
   const header = names => `${risk.tier} review by ${names.join(', ')} (${risk.reasons.join('; ')})`
 
   const block = (state, unchanged) => {
@@ -139,12 +175,12 @@ async function main() {
     if (existsSync(allowFile)) {
       rmSync(allowFile, { force: true })
       rounds.clear(roundId)
-      if (pid) patches.set(pid, { status: 'asked', findings: state.findings })
-      return finish('allowed once by you despite findings', `The user allowed this ${action} despite these second-look findings. Mention them in your summary:\n${list}`)
+      settle({ status: 'asked', findings: state.findings })
+      return pass('allowed once by you despite findings', `The user allowed this ${action} despite these second-look findings. Mention them in your summary:\n${list}`)
     }
     if (state.count > MAX_ROUNDS) {
       rounds.clear(roundId)
-      if (pid) patches.set(pid, { status: 'asked', findings: state.findings })
+      settle({ status: 'asked', findings: state.findings })
       return ask(`${state.header}: still failing after ${MAX_ROUNDS} rounds, your call`, `second-look findings after ${MAX_ROUNDS} fix rounds:\n${list}`)
     }
     if (!unchanged) rounds.set(roundId, state)
@@ -195,9 +231,9 @@ async function main() {
   if (!blocking.length) {
     rounds.clear(roundId)
     // Unverified claims are stored too, so the change is not settled and gets verified when a reviewer can.
-    if (pid) patches.set(pid, { status: 'passed', findings: [...unverified, ...findings] })
+    settle({ status: 'passed', findings: [...unverified, ...findings] })
     const advisory = [...unverified, ...findings.filter(f => f.severity >= 1)].slice(0, ADVISORY_LIMIT)
-    return finish(
+    return pass(
       `${header(done)}: pass${note}`,
       advisory.length && `second-look passed this ${action} with non-blocking findings. Consider them:\n${formatFindings(advisory)}`,
     )

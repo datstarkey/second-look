@@ -1,21 +1,22 @@
 # second-look
 
-Claude Code plugin. A PreToolUse hook sends the diff of `git commit`, `git push` or `gh pr create` to external reviewer CLIs (Codex, Antigravity and Claude), and blocks the command on serious findings. A skill provides the same review on demand. README.md is the user-facing spec; keep it in sync with behaviour and configuration.
+Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, and of later `git push`es to a branch that has been reviewed, to external reviewer CLIs (Codex, Antigravity and Claude), and blocks the command on serious findings. Commits are not gated. A skill provides the same review on demand. README.md is the user-facing spec; keep it in sync with behaviour and configuration.
 
 ## Layout
 
 - `hooks/hooks.json`: registers `scripts/gate.mjs` on `Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit`, timeout 960 s, which leaves room after the 900 s review budget. The file tools are matched only to stop the agent writing the bypass file.
-- `scripts/gate.mjs`: hook orchestration. It runs parse, capture, dedupe, triage, review, verify and decide.
+- `scripts/gate.mjs`: hook orchestration. It runs parse, plan (what needs review), triage, review, verify and decide.
 - `scripts/review.mjs`: CLI behind `skills/review/SKILL.md`. It prints a markdown report.
-- `scripts/lib/command.mjs`: shell tokenizer and command classifier. It returns the gated target, a chain error, or null.
-- `scripts/lib/diff.mjs`: everything that shells out to git: diff capture per scope, commit capture on a copied index, base/head range resolution, commit fingerprints and commit messages.
+- `scripts/lib/command.mjs`: shell tokenizer and command classifier. It returns every push and pull request in the command, each with the first earlier step that could change it, or an error, or null.
+- `scripts/lib/diff.mjs`: everything that shells out to git: diff capture per scope, base/head range resolution, per-commit fingerprints and commit messages.
 - `scripts/lib/risk.mjs`: deterministic triage (`skip`, `light` or `full`). It also builds the code-only patch that reviewers see.
 - `scripts/lib/prompt.mjs`: the reviewer prompt.
 - `scripts/lib/review.mjs`: the provider table, process spawning, output validation and the blocking rule (`isBlocking`).
 - `scripts/lib/state.mjs`: JSON stores under `CLAUDE_PLUGIN_DATA`:
   - `reviews/`: the cache.
   - `rounds/`: blocked-round state per session and repository.
-  - `patches/`: commit fingerprints already passed or put to the user.
+  - `patches/`: fingerprints of reviewed branch tips, passed or put to the user, keyed `hash(['tip', fingerprint])` so 0.4 per-commit records are ignored. A record covers the tip's whole tree, never the commits under it: a reviewer saw only the net diff.
+  - `branches/`: branches under review since their pull request, with its base, keyed by git common dir and name, so a rebase or amend does not ungate them.
 - `schema/findings.schema.json`: the single findings contract. It is passed to `claude --json-schema` and `codex --output-schema`, quoted in the prompt, and enforced again by `parseReview` for reviewers without schema support.
 
 ## Invariants
@@ -34,12 +35,12 @@ Each of these exists because breaking it caused, or would cause, a real failure:
 - **Off-schema output is an incomplete review, not a clean one.** `parseReview` validates every field and throws. A single malformed finding once crashed formatting, after the result had already been cached as a pass.
 - **The diff reaches reviewers over stdin only,** inside delimiter tags carrying a fresh random nonce. A static `END DIFF` marker can be forged by a diff line.
 - **The reviewed diff must be the landed diff.**
-  - A command may hold one gated action, plus one push directly after a commit. Other steps before it, or further gated actions after it, are denied with instructions to split them.
-  - The tokenizer drops redirections and `#` comments; otherwise `2>&1` became a pathspec and emptied the diff. A command that is only a redirection (`> file`, which truncates the file) is kept as a `>` command, so it counts as another step and is denied. An fd prefix is dropped only when unquoted.
-  - `replayProblem` denies replays that would be wrong or have side effects before approval: a `git add` in another worktree, and staging changed files that have a configured clean filter such as Git LFS. Git LFS is often configured globally, so it checks the changed files' `filter` attribute, not only the config. `git add -p/-i/-e/--pathspec-from-file` and `git commit -p/--interactive/--pathspec-from-file` cannot be replayed, so they are denied too.
-  - A commit is captured by `captureCommit`, which replays the staging steps on a copy of the index: `git add` from the same command, `-a`, `--include` and pathspecs, run with raw pathspecs from the command's directory so pathspec magic still works.
-  - Pushes of other refs and `--base` change the range; see `resolveRange`.
-- **Commit identity is exact content:** the parent tree and the new tree. `git patch-id` ignores whitespace, so a pass could carry over to a Python change with different indentation. A stored pass keeps its findings and counts only while none of them would block under the current policy.
+  - A command may hold one reviewable push or pull request. A step before it that is not `cd`, read-only git or another push (a commit, a script) is denied with instructions to split, decided before the diff is checked: the diff taken now would not include what that step adds.
+  - The tokenizer drops redirections and `#` comments; otherwise `2>&1` became a pathspec. A command that is only a redirection (`> file`, which truncates the file) is kept as a `>` command, so it counts as an earlier step. An fd prefix is dropped only when unquoted.
+  - A push is gated only once its branch is remembered or follows a `gh pr create` in the same command. It reviews the commits after the newest settled tip, against the pull request's base; after a merge commit it reviews the whole branch three-dot instead, so the merged-in changes stay out. See `plan` in `gate.mjs`.
+  - A hand-over at the round cap is stored as `asked` before the user answers, so it may have been refused. A push hand-over is approved once its tip, not on any remote-tracking branch when asked, is on one; a tip is usually pushed before `gh pr create`, so a PR hand-over is approved only once `gh pr view <branch>` finds the PR. An unapproved `asked` tip is asked again when unchanged, and re-recorded for the current action. With newer commits it is never a baseline: the whole branch is reviewed with its findings as `previous`.
+  - One target failing to plan must not discard another's deny: a failure counts as a target for the split rule.
+- **Commit identity is exact content:** the parent tree and the commit's tree. `git patch-id` ignores whitespace, so a pass could carry over to a Python change with different indentation. A stored pass keeps its findings and counts only while none of them would block under the current policy.
 - **Retries cannot game the round cap.** An unchanged reviewed diff (`diffKey`, code only, not the commit message) returns the stored verdict without advancing the round counter.
 - **The agent must not reach the bypass.**
   - The `second-look-allow` path appears only in `systemMessage`, never in text the agent sees.
@@ -65,10 +66,10 @@ There is no test suite yet. To check detection, call `detect()` from `scripts/li
 3. Pipe a PreToolUse payload into the gate:
 
    ```bash
-   echo '{"tool_name":"Bash","tool_input":{"command":"git add -A && git commit -m x"},"cwd":"<repo>","session_id":"t"}' \
+   echo '{"tool_name":"Bash","tool_input":{"command":"gh pr create --fill"},"cwd":"<repo>","session_id":"t"}' \
      | CLAUDE_PLUGIN_DATA=<scratch> node scripts/gate.mjs
    ```
 
-4. Check the full sequence: block, then an unchanged retry with the same round, then a partial fix at round 2, then a pass. After committing, `git push` should report that the commit was already reviewed. Setting `SECOND_LOOK_MAX_ROUNDS=0` exercises the hand-over to `ask`.
+4. Check the full sequence: `git commit` and the first `git push -u origin HEAD` produce no output; `gh pr create` reviews and records the branch; a planted bug in a new commit blocks the next `git push`, an unchanged retry keeps the same round, a fix passes; `git commit -m x && git push` on the reviewed branch is denied. Setting `SECOND_LOOK_MAX_ROUNDS=0` exercises the hand-over to `ask`.
 
 Run `claude plugin validate .` before every release.

@@ -34,8 +34,11 @@ export const cache = store('reviews')
 export const rounds = store('rounds')
 
 /**
- * Changes already dealt with, keyed by a hash of their tree fingerprint: { status: 'passed' | 'asked', findings }.
- * 'asked' means the user was shown the findings and chose; a commit that exists was approved.
+ * Reviewed branch tips, keyed by a hash of their tree fingerprint: { status: 'passed' | 'asked', findings }.
+ * A record covers the tip's whole tree, not the commits under it. 'asked' means the findings were put to the user;
+ * until that tip is pushed, publishing it again asks again.
  */
 export const patches = store('patches')
 
+/** Branches under review since their pull request: { base }, keyed by a hash of branchRef. Rebases do not ungate them. */
+export const branches = store('branches')

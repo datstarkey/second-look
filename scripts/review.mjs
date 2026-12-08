@@ -94,6 +94,6 @@ for (const r of results) {
   else {
     const findings = collect([r])
     const blocking = findings.filter(isBlocking).length
-    console.log(`${r.summary}\n${blocking} finding(s) would block a commit.\n\n${formatFindings(findings) || 'No findings.'}\n`)
+    console.log(`${r.summary}\n${blocking} finding(s) would block a pull request.\n\n${formatFindings(findings) || 'No findings.'}\n`)
   }
 }

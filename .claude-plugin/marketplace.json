@@ -6,7 +6,7 @@
     {
       "name": "second-look",
       "source": "./",
-      "description": "Risk-triaged adversarial code review by Claude, Codex and Antigravity, gating git commit, git push and gh pr create."
+      "description": "Risk-triaged adversarial code review by Claude, Codex and Antigravity, gating gh pr create and later pushes to a reviewed branch."
     }
   ]
 }

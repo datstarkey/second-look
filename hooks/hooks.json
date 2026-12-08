@@ -1,5 +1,5 @@
 {
-  "description": "Adversarial review of the diff before git commit, git push and gh pr create",
+  "description": "Adversarial review of the branch before gh pr create, and of later pushes to a reviewed branch",
   "hooks": {
     "PreToolUse": [
       {
