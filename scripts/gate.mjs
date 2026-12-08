@@ -1,7 +1,7 @@
 // PreToolUse hook: reviews what a gh pr create, or a later push to a branch already reviewed, is about to publish.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { detect } from './lib/command.mjs'
-import { branchRef, captureDiff, commitMessages, gitPath, onRemote, prExists, rangeCommits, repoRoot, resolveRange } from './lib/diff.mjs'
+import { branchRef, captureDiff, commitMessages, gitPath, allBranches, mergeBase, onRemote, prExists, rangeCommits, repoRoot, resolveRange, upstreamName } from './lib/diff.mjs'
 import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
 import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
@@ -38,8 +38,8 @@ const ask = (message, reason) =>
 // A pass counts only while its stored findings still pass under the current SECOND_LOOK_BLOCK_AT.
 const settled = entry => entry?.status === 'asked' || (entry?.status === 'passed' && !entry.findings?.some(isBlocking))
 // 'tip' versions the key: records from 0.4 covered one commit's diff, not a whole branch state.
-const tipKey = commit => hash(['tip', commit.fingerprint])
-const record = commit => patches.get(tipKey(commit))
+// A tip's review covers the diff from one merge base; another base means another diff, so it is part of the key.
+const tipKey = (commit, base) => hash(['tip', commit.fingerprint, base])
 // A hand-over is stored before the user answers, so it may have been refused. A push hand-over counts as approved
 // once its tip reaches a remote, if it was not there already, as it usually is before gh pr create. A pull request
 // hand-over counts as approved once gh knows a pull request from the branch.
@@ -60,28 +60,39 @@ const approved = (root, entry, sha, ref) =>
 function plan(target, afterPr) {
   const root = repoRoot(target.cwd)
   const push = target.action === 'push'
-  const ref = branchRef(root, target.head)
+  const savedFor = ref => ref && branches.get(hash(ref.id))
+  // Any name the branch goes by: the source, its upstream, and for a push the `dst` of `src:dst`. Matching on any of
+  // them can gate an unusual push that did not need it, but never lets one through that did.
+  const names = (src = 'HEAD', dst) => [branchRef(root, src), branchRef(root, src, upstreamName(root, src)), dst && branchRef(root, src, dst)].filter(Boolean)
+  // Several branches at once cannot be reviewed as one diff: refused only when one of them is under review.
+  if (target.every || target.refs) {
+    const refs = target.every ? allBranches(root).map(n => branchRef(root, n, n)) : target.refs.flatMap(r => names(r.src, r.dst))
+    return afterPr || refs.some(savedFor) ? { target, multi: true } : null
+  }
+  const found = names(target.head, target.dest)
+  const ref = found.find(savedFor) ?? found[0]
   const branchKey = ref && hash(ref.id)
-  const saved = branchKey && branches.get(branchKey)
+  const saved = savedFor(ref)
   if (push && !saved && !afterPr) return null
   // An earlier step in the same command, such as a commit or a fetch, changes what lands or the range itself.
   if (target.before) return { target, stale: true }
-  if (!push && branchKey) branches.set(branchKey, { base: target.base })
+  if (!push) found.forEach(r => branches.set(hash(r.id), { base: target.base }))
   const branch = resolveRange(root, push ? { head: target.head, base: saved?.base } : target)
   const commits = rangeCommits(root, branch)
-  const records = commits.map(record)
+  const scope = mergeBase(root, branch.base, branch.head)
+  const records = commits.map(c => patches.get(tipKey(c, scope)))
   // A record covers the whole tree of the tip it was made on, so the newest settled one is the baseline.
   const newest = records.findIndex(settled)
   const baseline = records[newest]
   // An unapproved hand-over is asked again when unchanged. With newer commits it is no baseline: the whole branch
   // is reviewed with its findings as the previous round, so a fix is checked and an unfixed finding comes back.
   const pending = baseline?.status === 'asked' && !approved(root, baseline, commits[newest].sha, ref)
-  if (newest === 0) return pending ? { target, root, branchKey, tip: commits[0], asked: baseline.findings } : null
+  if (newest === 0) return pending ? { target, root, branchKey, scope, tip: commits[0], asked: baseline.findings } : null
   // Commits after a merge would bring the merged branch's changes into the diff, so the whole branch is reviewed.
   const incremental = push && newest > 0 && !pending && !commits.slice(0, newest).some(c => c.merge)
   const range = incremental ? { base: commits[newest].sha, head: branch.head } : branch
   const { diff } = captureDiff(root, { scope: 'branch', ...range })
-  return { target, root, branchKey, range, tip: commits[0], diff, previous: pending ? baseline.findings : undefined }
+  return { target, root, branchKey, scope, range, tip: commits[0], diff, previous: pending ? baseline.findings : undefined }
 }
 
 async function review(reviewers, args, root) {
@@ -110,7 +121,6 @@ async function main() {
 
   const found = detect(ti.command ?? '', { cwd: input.cwd ?? process.cwd(), ps: tool === 'PowerShell' })
   if (!found) return
-  if (found.error) return deny('asked Claude to split the command so the reviewed diff is what lands', found.error)
 
   const plans = []
   const failures = []
@@ -118,7 +128,7 @@ async function main() {
   for (const target of found.targets) {
     try {
       const p = plan(target, afterPr)
-      if (p && (p.stale || p.asked || p.diff.trim())) plans.push(p)
+      if (p && (p.stale || p.multi || p.asked || p.diff.trim())) plans.push(p)
     } catch (e) {
       failures.push({ target, why: `could not capture the diff: ${e.message}` })
     }
@@ -132,7 +142,13 @@ async function main() {
   }
   if (failures.length) return unreviewed(failures[0].target.action, failures[0].why)
   if (!plans.length) return
-  const [{ target, root, branchKey, range, tip, diff, asked, previous }] = plans
+  const [{ target, root, branchKey, scope, range, tip, diff, asked, previous, multi }] = plans
+  if (multi) {
+    return deny(
+      'asked Claude to push one branch at a time',
+      'Push one branch per command, for example `git push origin <branch>`, so second-look can review what it lands.',
+    )
+  }
   const { action, before } = target
   if (before) {
     return deny(
@@ -143,11 +159,11 @@ async function main() {
   }
   if (asked) {
     // Re-recorded for this action, so approving this push gives the next one a baseline.
-    patches.set(tipKey(tip), askedEntry(root, tip, action, asked))
+    patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked))
     return ask('same change you were asked about before', formatFindings(asked))
   }
   const settle = entry => {
-    if (tip) patches.set(tipKey(tip), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings) : entry)
+    if (tip) patches.set(tipKey(tip, scope), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings) : entry)
     if (branchKey && !branches.get(branchKey)) branches.set(branchKey, {})
   }
 

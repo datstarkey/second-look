@@ -145,9 +145,12 @@ function gitParts(argv) {
 
 const PUSH_VALUE_OPTS = new Set(['--repo', '--receive-pack', '--exec', '--push-option', '-o'])
 
-const ONE_REF = 'Push one branch per command, for example `git push origin <branch>`, so second-look can review what it lands.'
+const branchName = ref => ref.replace(/^\+/, '').replace(/^refs\/heads\//, '')
 
-/** @returns {null} when nothing to review, `{ error }`, or the pushed ref. */
+/**
+ * @returns {null} when nothing to review; `{ every }` for every branch (`--all`, a `*` refspec); `{ refs }` for several
+ * refspecs; else the pushed source ref and, when the refspec names one, the remote branch it updates.
+ */
 function parsePush(args) {
   const positional = []
   let tags = false
@@ -164,13 +167,23 @@ function parsePush(args) {
     if (PUSH_VALUE_OPTS.has(a)) i++
     else if (!a.startsWith('-')) positional.push(a)
   }
-  const [, refspec, ...more] = positional
-  if (every || more.length) return { error: ONE_REF }
+  const [, ...specs] = positional
+  const refs = []
+  for (let i = 0; i < specs.length; i++) {
+    // `tag <name>` pushes one tag.
+    if (specs[i] === 'tag') {
+      i++
+      continue
+    }
+    const [src, dst] = specs[i].replace(/^\+/, '').split(':')
+    if (src?.includes('*')) every = true
+    else if (src) refs.push({ src, dst: dst && branchName(dst) }) // `:branch` deletes
+  }
+  if (every) return { every }
   // `git push --tags` with no refspec pushes only tags.
-  if (!refspec) return tags ? null : {}
-  const [src] = refspec.replace(/^\+/, '').split(':')
-  if (!src) return null // `git push origin :branch` deletes
-  return { head: src }
+  if (!specs.length) return tags ? null : { head: 'HEAD' }
+  if (refs.length > 1) return { refs }
+  return refs.length ? { head: refs[0].src, dest: refs[0].dst } : null
 }
 
 function optionValue(args, long, short) {
@@ -198,14 +211,13 @@ function classify(argv) {
   const { dir, sub, args } = gitParts(argv)
   if (sub === 'push') {
     const push = parsePush(args)
-    if (push?.error) return { kind: 'invalid', error: push.error }
     return push ? { kind: 'publish', action: 'push', dir, ...push } : { kind: 'prep' }
   }
   return PREP_GIT.has(sub) ? { kind: 'prep' } : { kind: 'other' }
 }
 
 /**
- * @returns {null | { error: string } | { targets: object[] }} every push or pull request in the command, in order.
+ * @returns {null | { targets: object[] }} every push or pull request in the command, in order.
  * A target's `before` is the first earlier step that could change what it publishes, such as a commit.
  */
 export function detect(command, { cwd, ps }) {
@@ -214,11 +226,11 @@ export function detect(command, { cwd, ps }) {
   const targets = []
   for (const argv of commands(command, ps)) {
     const c = classify(argv)
-    if (c.kind === 'invalid') return { error: c.error }
     if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, c.dir) : dir
     else if (c.kind === 'other') before ??= argv.join(' ')
     else if (c.kind === 'publish') {
-      targets.push({ action: c.action, cwd: c.dir ? resolvePath(dir, c.dir) : dir, base: c.base, head: c.head, before })
+      const { kind, dir: at, ...rest } = c
+      targets.push({ ...rest, cwd: at ? resolvePath(dir, at) : dir, before })
     }
   }
   return targets.length ? { targets } : null

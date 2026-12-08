@@ -41,16 +41,47 @@ function mustResolve(cwd, ref, what) {
   return sha
 }
 
-/** The branch `head` names; id includes the shared git dir so every worktree agrees. Null when detached or unknown. */
-export function branchRef(cwd, head = 'HEAD') {
+/**
+ * The branch `name`, or else the one `head` names; id includes the shared git dir so every worktree agrees.
+ * Null when detached or unknown.
+ */
+export function branchRef(cwd, head = 'HEAD', name) {
   try {
-    const name = git(cwd, ['rev-parse', '--abbrev-ref', head]).trim()
+    name ||= git(cwd, ['rev-parse', '--abbrev-ref', head]).trim()
     if (!name || name === 'HEAD') return null
     return { name, id: `${resolvePath(cwd, git(cwd, ['rev-parse', '--git-common-dir']).trim())}:${name}` }
   } catch {
     return null
   }
 }
+
+/** The remote branch name `head` tracks, which a plain `git push` can update under another name. */
+export function upstreamName(cwd, head = 'HEAD') {
+  try {
+    return git(cwd, ['rev-parse', '--symbolic-full-name', `${head}@{upstream}`]).trim().replace(/^refs\/remotes\/[^/]+\//, '') || null
+  } catch {
+    return null
+  }
+}
+
+/** The commit a branch diff starts from, which a tip's review covers; '' when the two share no history. */
+export function mergeBase(cwd, base, head) {
+  try {
+    return git(cwd, ['merge-base', base, head]).trim()
+  } catch {
+    return ''
+  }
+}
+
+/** Local branch names and remote-tracking ones without their remote, which a `*` refspec or `--all` can update. */
+export const allBranches = cwd => [
+  ...new Set(
+    git(cwd, ['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'])
+      .split('\n')
+      .filter(r => r && !r.endsWith('/HEAD'))
+      .map(r => r.replace(/^refs\/(heads|remotes\/[^/]+)\//, '')),
+  ),
+]
 
 /** Whether gh knows a pull request from this branch, in any state. False when gh is missing or fails. */
 export function prExists(cwd, branch) {
