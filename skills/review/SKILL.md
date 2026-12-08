@@ -13,7 +13,7 @@ You run in the background, without the conversation. Your final message is the r
 Run the review engine from the repository root:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" --scope <scope> [--base <ref>] [--commit <sha>] [--focus "<text>"] [--providers agy,codex,claude] [--tier full|light|auto]
+node "${CLAUDE_PLUGIN_ROOT}/scripts/review.mjs" --scope <scope> [--base <ref>] [--commit <sha>] [--focus "<text>"] [--providers claude,agy,codex] [--tier full|light|auto]
 ```
 
 - `--scope`: `uncommitted` (default: tracked changes plus untracked files), `staged`, `branch` (against `--base`, default the remote's default branch), or `commit` (needs `--commit`).

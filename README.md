@@ -80,7 +80,7 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `SECOND_LOOK` | on | `off` disables the gate |
-| `SECOND_LOOK_PROVIDERS` | `agy,codex,claude` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings |
+| `SECOND_LOOK_PROVIDERS` | `claude,agy,codex` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings |
 | `SECOND_LOOK_BLOCK_AT` | `2` | `3` blocks on critical findings only |
 | `SECOND_LOOK_MAX_ROUNDS` | `3` | Blocked rounds before the gate asks you instead |
 | `SECOND_LOOK_TIMEOUT` | `900` | Seconds for the whole review, shared by every reviewer and verifier. Keep it under the hook's 960 s limit |

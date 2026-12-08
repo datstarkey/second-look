@@ -1,6 +1,6 @@
 {
   "name": "second-look",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Risk-triaged adversarial code review by Claude, Codex and Antigravity, gating gh pr create and later pushes to a reviewed branch.",
   "author": { "name": "datstarkey" },
   "repository": "https://github.com/datstarkey/second-look",

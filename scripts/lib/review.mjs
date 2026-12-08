@@ -14,8 +14,8 @@ const WIN = process.platform === 'win32'
 
 export const SEVERITY = ['nit', 'minor', 'important', 'critical']
 const CATEGORIES = ['correctness', 'security', 'data-loss', 'concurrency', 'other']
-// Claude last: in the one-reviewer tier it would be Claude reviewing Claude's own work.
-const DEFAULT_PROVIDERS = 'agy,codex,claude'
+// Claude first: the light tier runs it alone, and Antigravity, then Codex, must confirm a finding before it blocks.
+const DEFAULT_PROVIDERS = 'claude,agy,codex'
 
 const INSTRUCTION = 'Review the change supplied on stdin. Reply with only the JSON object it describes.'
 const env = name => process.env[`SECOND_LOOK_${name}`]
