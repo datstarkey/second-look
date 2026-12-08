@@ -252,14 +252,8 @@ async function main() {
 
   let results = []
   try {
-    if (risk.tier === 'full') results = await review(installed, args, root)
-    // The light tier needs one reviewer: if one fails, for example on a usage limit, the next one takes over.
-    else {
-      for (const reviewer of installed) {
-        results.push(...(await review([reviewer], args, root)))
-        if (results.at(-1).ok) break
-      }
-    }
+    // The light tier is the first reviewer alone, with no fallback: if it fails, the change goes unreviewed.
+    results = await review(risk.tier === 'full' ? installed : installed.slice(0, 1), args, root)
   } catch (e) {
     if (e instanceof DiffTooLarge) return ask(`too large to review`, `second-look could not review this ${action}: ${e.message}.`)
     throw e
@@ -275,7 +269,7 @@ async function main() {
   if (risk.tier === 'light' && findings.some(isBlocking)) {
     unverified = findings.filter(isBlocking)
     findings = findings.filter(f => !isBlocking(f))
-    for (const verifier of installed.slice(installed.findIndex(r => r.name === done[0]) + 1)) {
+    for (const verifier of installed.slice(1)) {
       const [v] = await review([verifier], { ...args, verify: unverified }, root)
       if (v.ok) {
         findings.push(...collect([v]))

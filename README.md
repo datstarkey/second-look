@@ -42,7 +42,7 @@ Requires Node.js 18 or later, git and the GitHub CLI. Then install the reviewer 
    A push that names several refs, uses a `*` refspec, `--all` or `--mirror`, is denied when one of those branches is under review.
 4. **Triage**, deterministically and with no model call:
    - **skip:** only styles, docs, assets or lockfiles changed. No review, so a CSS tweak costs nothing. Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) are never skipped.
-   - **light:** ordinary code. The first available reviewer checks it; if it fails, the next one takes over. If it would block, the next installed reviewer must confirm the findings first. If none can, the findings are passed on as advice and do not block.
+   - **light:** ordinary code. The first available reviewer, Claude by default, checks it alone. If it fails, the change is reported as not reviewed. If it would block, the next installed reviewer must confirm the findings first. If none can, the findings are passed on as advice and do not block.
    - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files, or more than 300 changed code lines. Every reviewer checks it in parallel.
    - Skip-class files that ride along with code are left out of what reviewers see, and are listed as omitted.
 5. **Review.** Every finding must name a concrete failure scenario. It also carries a category (`correctness`, `security`, `data-loss`, `concurrency`, `other`), a severity from `0` nit to `3` critical, and a confidence.
