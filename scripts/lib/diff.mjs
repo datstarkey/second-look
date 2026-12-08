@@ -98,18 +98,21 @@ export const allBranches = cwd => [
   ),
 ]
 
-/** Whether gh knows a pull request from this branch, in any state. False when gh is missing or fails. */
-export function prExists(cwd, branch) {
+/**
+ * The state gh shows for the pull request from this branch (OPEN, MERGED, CLOSED), null when it has none, and
+ * undefined when gh is missing or fails, so a caller can tell an unknown answer from a negative one.
+ */
+export function prState(cwd, branch) {
   try {
-    const out = execFileSync('gh', ['pr', 'view', branch, '--json', 'number', '--jq', '.number'], {
+    const out = execFileSync('gh', ['pr', 'view', branch, '--json', 'state', '--jq', '.state'], {
       cwd,
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 15_000,
     })
-    return Boolean(out.trim())
-  } catch {
-    return false
+    return out.trim() || null
+  } catch (e) {
+    return /no (open )?pull requests? found/i.test(e.stderr ?? '') ? null : undefined
   }
 }
 

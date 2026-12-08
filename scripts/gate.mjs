@@ -1,7 +1,7 @@
 // PreToolUse hook: reviews what a gh pr create, or a later push to a branch already reviewed, is about to publish.
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { detect } from './lib/command.mjs'
-import { allBranches, branchRef, captureDiff, commitMessages, defaultBase, ghMergeBase, gitPath, mergeBase, onRemote, prExists, rangeCommits, repoRoot, resolveRange, upstreamName } from './lib/diff.mjs'
+import { allBranches, branchRef, captureDiff, commitMessages, defaultBase, ghMergeBase, gitPath, mergeBase, onRemote, prState, rangeCommits, repoRoot, resolveRange, upstreamName } from './lib/diff.mjs'
 import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
 import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
@@ -13,7 +13,27 @@ const ADVISORY_LIMIT = 5
 const limited = r => !r.ok && r.limited
 const ALLOW_FILE = 'second-look-allow'
 
+// Branches a pull request puts under review: written only when the hook lets the command run, and pending until gh
+// shows the pull request open, since the user or gh can still stop it. A failed write is reported, never thrown.
+const registrations = []
+const register = () => {
+  try {
+    for (const r of registrations.splice(0)) branches.set(r.key, { base: r.base, pending: true })
+  } catch (e) {
+    return `could not record the branch, so its later pushes will not be reviewed: ${e.message}`
+  }
+}
 const emit = obj => {
+  const decision = obj.hookSpecificOutput?.permissionDecision
+  const failure = decision !== 'deny' && register()
+  if (failure) {
+    const context = [obj.hookSpecificOutput?.additionalContext, `second-look ${failure}. Tell the user.`].filter(Boolean).join('\n\n')
+    obj = {
+      ...obj,
+      systemMessage: `${obj.systemMessage ?? 'second-look:'} (${failure})`,
+      hookSpecificOutput: { hookEventName: 'PreToolUse', ...obj.hookSpecificOutput, additionalContext: context },
+    }
+  }
   process.stdout.write(JSON.stringify(obj))
   process.exit(0)
 }
@@ -52,7 +72,7 @@ const askedEntry = (root, tip, action, findings) => ({
   approvable: action === 'push' && !onRemote(root, tip.sha),
 })
 const approved = (root, entry, sha, ref) =>
-  entry.via === 'push' ? entry.approvable && onRemote(root, sha) : Boolean(ref && prExists(root, ref.name))
+  entry.via === 'push' ? entry.approvable && onRemote(root, sha) : Boolean(ref && prState(root, ref.name))
 
 /**
  * What a target publishes that still needs review, or null. A pull request covers its whole branch and puts the
@@ -62,7 +82,16 @@ const approved = (root, entry, sha, ref) =>
 function plan(target, afterPr) {
   const root = repoRoot(target.cwd)
   const push = target.action === 'push'
-  const savedFor = ref => ref && branches.get(hash(ref.id))
+  const savedFor = ref => {
+    const saved = ref && branches.get(hash(ref.id))
+    if (!saved?.pending) return saved
+    const state = prState(root, ref.name)
+    // When gh cannot answer, the branch stays gated rather than slipping through unreviewed.
+    if (state === undefined) return { base: saved.base }
+    if (state !== 'OPEN') return null
+    branches.set(hash(ref.id), { base: saved.base })
+    return { base: saved.base }
+  }
   // Any name the branch goes by: the source, its upstream, and for a push the `dst` of `src:dst`. Matching on any of
   // them can gate an unusual push that did not need it, but never lets one through that did.
   const names = (src = 'HEAD', dst) => {
@@ -76,7 +105,6 @@ function plan(target, afterPr) {
   }
   const found = names(target.head, target.dest)
   const ref = found.find(savedFor) ?? found[0]
-  const branchKey = ref && hash(ref.id)
   const saved = savedFor(ref)
   if (push && !saved && !afterPr) return null
   // An earlier step in the same command, such as a commit or a fetch, changes what lands or the range itself.
@@ -85,11 +113,10 @@ function plan(target, afterPr) {
   const head = found[0]
   const merged = !push && !target.base && head && ghMergeBase(root, head.name)
   const base = push ? saved?.base : (target.base ?? (merged ? `origin/${merged}` : undefined))
-  if (!push) {
-    // Never the pull request's own base: a branch made from it tracks it, which would put every such branch under review.
-    const baseName = base?.replace(/^origin\//, '') ?? defaultBase(root)
-    for (const r of found) if (r.name !== baseName) branches.set(hash(r.id), { base })
-  }
+  // A pull request puts only its head branch under review, never an upstream such as main that other branches share,
+  // and never its own base. Applied once the command is allowed to run.
+  const baseName = base?.replace(/^origin\//, '') ?? defaultBase(root)
+  if (!push && head && head.name !== baseName) registrations.push({ key: hash(head.id), base })
   const branch = resolveRange(root, { head: target.head, base })
   const commits = rangeCommits(root, branch)
   const scope = mergeBase(root, branch.base, branch.head)
@@ -100,12 +127,12 @@ function plan(target, afterPr) {
   // An unapproved hand-over is asked again when unchanged. With newer commits it is no baseline: the whole branch
   // is reviewed with its findings as the previous round, so a fix is checked and an unfixed finding comes back.
   const pending = baseline?.status === 'asked' && !approved(root, baseline, commits[newest].sha, ref)
-  if (newest === 0) return pending ? { target, root, branchKey, scope, tip: commits[0], asked: baseline.findings } : null
+  if (newest === 0) return pending ? { target, root, scope, tip: commits[0], asked: baseline.findings } : null
   // Commits after a merge would bring the merged branch's changes into the diff, so the whole branch is reviewed.
   const incremental = push && newest > 0 && !pending && !commits.slice(0, newest).some(c => c.merge)
   const range = incremental ? { base: commits[newest].sha, head: branch.head } : branch
   const { diff } = captureDiff(root, { scope: 'branch', ...range })
-  return { target, root, branchKey, scope, range, tip: commits[0], diff, previous: pending ? baseline.findings : undefined }
+  return { target, root, scope, range, tip: commits[0], diff, previous: pending ? baseline.findings : undefined }
 }
 
 async function review(reviewers, args, root) {
@@ -154,8 +181,8 @@ async function main() {
     )
   }
   if (failures.length) return unreviewed(failures[0].target.action, failures[0].why)
-  if (!plans.length) return
-  const [{ target, root, branchKey, scope, range, tip, diff, asked, previous, multi }] = plans
+  if (!plans.length) return emit({})
+  const [{ target, root, scope, range, tip, diff, asked, previous, multi }] = plans
   if (multi) {
     return deny(
       'asked Claude to push one branch at a time',
@@ -177,7 +204,6 @@ async function main() {
   }
   const settle = entry => {
     if (tip) patches.set(tipKey(tip, scope), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings) : entry)
-    if (branchKey && !branches.get(branchKey)) branches.set(branchKey, {})
   }
 
   const risk = assessRisk(diff)
