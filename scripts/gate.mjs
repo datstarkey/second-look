@@ -64,12 +64,12 @@ function plan(target, afterPr) {
   const branchKey = ref && hash(ref.id)
   const saved = branchKey && branches.get(branchKey)
   if (push && !saved && !afterPr) return null
+  // An earlier step in the same command, such as a commit or a fetch, changes what lands or the range itself.
+  if (target.before) return { target, stale: true }
   if (!push && branchKey) branches.set(branchKey, { base: target.base })
   const branch = resolveRange(root, push ? { head: target.head, base: saved?.base } : target)
   const commits = rangeCommits(root, branch)
   const records = commits.map(record)
-  // An earlier step in the same command, such as a commit, changes what lands after this diff would be taken.
-  if (target.before) return { target, stale: true }
   // A record covers the whole tree of the tip it was made on, so the newest settled one is the baseline.
   const newest = records.findIndex(settled)
   const baseline = records[newest]
