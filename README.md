@@ -2,7 +2,7 @@
 
 Adversarial code review for Claude Code. Before Claude opens a pull request with `gh pr create`, other models review the branch and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings. Once a branch has been reviewed, each later `git push` to it is reviewed too, for the commits it adds. Commits, and pushes of a branch that has not been through a pull request review, are never gated.
 
-Reviewers run in parallel: **Antigravity** (Google's `agy` CLI), **Codex** (`codex exec`, read-only sandbox) and **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus). Missing CLIs are skipped.
+Reviewers: **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus), **Antigravity** (Google's `agy` CLI) and **Codex** (`codex exec`, read-only sandbox). Missing CLIs are skipped.
 
 ## Install
 
@@ -11,15 +11,22 @@ Reviewers run in parallel: **Antigravity** (Google's `agy` CLI), **Codex** (`cod
 /plugin install second-look@second-look
 ```
 
-Install and sign in to the reviewer CLIs you want:
+Requires Node.js 18 or later, git and the GitHub CLI. Then install the reviewer CLIs you want. Sign in to each one once in your own terminal: reviewers run headless and cannot show a sign-in prompt. A CLI must be on the `PATH` of the shell Claude Code runs in, or it is skipped.
 
-| Reviewer | Install |
-|----------|---------|
-| Codex | `npm i -g @openai/codex`, then `codex login` |
-| Antigravity | `brew install --cask antigravity-cli` on macOS, or see [getting started](https://antigravity.google/docs/cli/getting-started). Run `agy` once to sign in, or set `GEMINI_API_KEY` |
-| Claude | Already there: it is Claude Code |
+| CLI | macOS and Linux | Windows | Sign in |
+|-----|-----------------|---------|---------|
+| GitHub CLI (`gh`), required | `brew install gh`, or the [Linux packages](https://github.com/cli/cli/blob/trunk/docs/install_linux.md) | `winget install --id GitHub.cli --source winget` | `gh auth login` |
+| Codex | `curl -fsSL https://chatgpt.com/codex/install.sh \| sh`, or `brew install --cask codex` | `powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 \| iex"` | `codex login`, or `codex login --device-auth` over SSH |
+| Antigravity (`agy`) | `curl -fsSL https://antigravity.google/cli/install.sh \| bash`, or `brew install --cask antigravity-cli` | `irm https://antigravity.google/cli/install.ps1 \| iex` in PowerShell | Run `agy` and choose Google OAuth |
+| Claude | Already there: it is Claude Code | | |
 
-Requires Node.js 18 or later and git.
+- `npm install -g @openai/codex` also installs Codex, on any OS. `codex login status` shows how it is signed in.
+- To use an OpenAI API key instead of a ChatGPT account, run `printenv OPENAI_API_KEY | codex login --with-api-key`.
+- `brew install --cask antigravity` installs the Antigravity desktop app, not the CLI.
+- The Antigravity install script puts `agy` in `~/.local/bin`, or in `%LOCALAPPDATA%\agy\bin` on Windows. Make sure that folder is on your `PATH`.
+- To use a Gemini API key instead of a Google account, set `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` and export `GEMINI_API_KEY`. The key alone has no effect.
+- For a Google Cloud project, run `gcloud auth application-default login --project <project>` and export `AGY_ADC_AUTH=true`.
+- See the [Codex](https://developers.openai.com/codex/cli) and [Antigravity](https://antigravity.google/docs/cli/getting-started) docs for other options.
 
 ## How the gate works
 
