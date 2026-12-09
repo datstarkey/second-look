@@ -133,8 +133,9 @@ function plan(target, afterPr) {
     return afterPr || refs.some(savedFor) ? { target, multi: true } : null
   }
   const found = names(target.head, target.dest)
-  // The branch the command updates: a push's `dst`, else its upstream, else its source; a pull request's head.
-  const updated = (push ? found.at(-1) : found[0])?.id
+  // The branch the command updates: a push's `dst`, else its source's own name, never the upstream, which branches made
+  // from a shared branch share; a pull request's head.
+  const updated = branchRef(root, target.head ?? 'HEAD', push ? target.dest : undefined)?.id
   const ref = found.find(savedFor) ?? found[0]
   const saved = savedFor(ref)
   if (push && !saved && !afterPr) return null
@@ -159,7 +160,7 @@ function plan(target, afterPr) {
   // the whole branch is reviewed with its findings as the previous round, so a fix is checked and an unfixed finding
   // comes back.
   const pending = baseline?.status === 'asked' && !approved(root, baseline, commits[newest].sha, ref)
-  if (newest === 0) return pending ? { target, root, scope, tip: commits[0], updated, asked: baseline.findings, capped: Boolean(updated) && baseline.capped === updated } : null
+  if (newest === 0) return pending ? { target, root, scope, tip: commits[0], updated, asked: baseline.findings, capped: baseline.capped } : null
   // Commits after a merge would bring the merged branch's changes into the diff, so the whole branch is reviewed.
   const incremental = push && newest > 0 && !pending && !commits.slice(0, newest).some(c => c.merge)
   const range = incremental ? { base: commits[newest].sha, head: branch.head } : branch
@@ -228,8 +229,9 @@ async function main() {
   if (target.before) return split(target)
   if (asked) {
     // Re-recorded for this action, so landing this push gives the next one a baseline.
-    patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked, capped && updated))
-    return capped
+    // The cap marker is kept, so asking here for another branch never takes away the branch's own cap pass.
+    patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked, capped))
+    return updated && capped === updated
       ? letThrough(asked, 'same change let through at the round cap before')
       : ask('same change you were asked about before', formatFindings(asked))
   }
