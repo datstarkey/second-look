@@ -78,7 +78,7 @@ const ask = (message, reason, outcome = 'ask') =>
     outcome,
   )
 // The round cap lets the command through with its findings still open, rather than prompting the user.
-const capped = (findings, message) =>
+const letThrough = (findings, message) =>
   pass(
     message,
     `second-look let this through with these findings unresolved. Tell the user:\n${formatFindings(findings)}`,
@@ -89,14 +89,16 @@ const settled = entry => entry?.status === 'asked' || (entry?.status === 'passed
 // 'tip' versions the key: records from 0.4 covered one commit's diff, not a whole branch state.
 // A tip's review covers the diff from one merge base; another base means another diff, so it is part of the key.
 const tipKey = (commit, base) => hash(['tip', commit.fingerprint, base])
-// A pass at the round cap, or by the user's override, is stored before the command runs, so the command may have
-// failed. A push counts as landed once its tip reaches a remote, if it was not there already, as it usually is before
-// gh pr create. A pull request counts as landed once gh knows a pull request from the branch.
-const askedEntry = (root, tip, action, findings) => ({
+// A pass at the round cap, a pass by the user's override, and a 0.6.2 hand-over are stored before the command runs,
+// so it may have failed or been refused. A push counts as approved once its tip reaches a remote, if it was not there
+// already, as it usually is before gh pr create. A pull request counts as approved once gh knows a pull request from
+// the branch. Only a cap pass, on the branch that reached the cap, is let through again unapproved; the others ask.
+const askedEntry = (root, tip, action, findings, capped) => ({
   status: 'asked',
   findings,
   via: action,
   approvable: action === 'push' && !onRemote(root, tip.sha),
+  ...(capped && { capped }),
 })
 const approved = (root, entry, sha, ref) =>
   entry.via === 'push' ? entry.approvable && onRemote(root, sha) : Boolean(ref && prState(root, ref.name))
@@ -131,6 +133,8 @@ function plan(target, afterPr) {
     return afterPr || refs.some(savedFor) ? { target, multi: true } : null
   }
   const found = names(target.head, target.dest)
+  // The branch the command updates: a push's `dst`, else its upstream, else its source; a pull request's head.
+  const updated = (push ? found.at(-1) : found[0])?.id
   const ref = found.find(savedFor) ?? found[0]
   const saved = savedFor(ref)
   if (push && !saved && !afterPr) return null
@@ -151,15 +155,16 @@ function plan(target, afterPr) {
   // A record covers the whole tree of the tip it was made on, so the newest settled one is the baseline.
   const newest = records.findIndex(settled)
   const baseline = records[newest]
-  // An unlanded cap pass is passed again when unchanged. With newer commits it is no baseline: the whole branch
-  // is reviewed with its findings as the previous round, so a fix is checked and an unfixed finding comes back.
+  // An unapproved record is handled again when unchanged, by askedEntry's rule. With newer commits it is no baseline:
+  // the whole branch is reviewed with its findings as the previous round, so a fix is checked and an unfixed finding
+  // comes back.
   const pending = baseline?.status === 'asked' && !approved(root, baseline, commits[newest].sha, ref)
-  if (newest === 0) return pending ? { target, root, scope, tip: commits[0], asked: baseline.findings } : null
+  if (newest === 0) return pending ? { target, root, scope, tip: commits[0], updated, asked: baseline.findings, capped: Boolean(updated) && baseline.capped === updated } : null
   // Commits after a merge would bring the merged branch's changes into the diff, so the whole branch is reviewed.
   const incremental = push && newest > 0 && !pending && !commits.slice(0, newest).some(c => c.merge)
   const range = incremental ? { base: commits[newest].sha, head: branch.head } : branch
   const { diff } = captureDiff(root, { scope: 'branch', ...range })
-  return { target, root, scope, range, tip: commits[0], diff, branch: ref?.id, previous: pending ? baseline.findings : undefined }
+  return { target, root, scope, range, tip: commits[0], diff, updated, previous: pending ? baseline.findings : undefined }
 }
 
 async function review(reviewers, args, root) {
@@ -212,7 +217,7 @@ async function main() {
   // An earlier step may be what creates or changes the repository, as with \`git worktree add\` or \`git init\`.
   if (failures.length) return failures[0].target.before ? split(failures[0].target) : unreviewed(failures[0].target.action, failures[0].why)
   if (!plans.length) return emit({})
-  const [{ target, root, scope, range, tip, diff, branch, asked, previous, multi }] = plans
+  const [{ target, root, scope, range, tip, diff, updated, asked, capped, previous, multi }] = plans
   if (multi) {
     return deny(
       'asked Claude to push one branch at a time',
@@ -223,11 +228,13 @@ async function main() {
   if (target.before) return split(target)
   if (asked) {
     // Re-recorded for this action, so landing this push gives the next one a baseline.
-    patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked))
-    return capped(asked, 'same change let through before')
+    patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked, capped && updated))
+    return capped
+      ? letThrough(asked, 'same change let through at the round cap before')
+      : ask('same change you were asked about before', formatFindings(asked))
   }
   const settle = entry => {
-    if (tip) patches.set(tipKey(tip, scope), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings) : entry)
+    if (tip) patches.set(tipKey(tip, scope), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings, entry.capped) : entry)
   }
 
   const risk = assessRisk(diff)
@@ -241,7 +248,7 @@ async function main() {
 
   const intent = commitMessages(root, range)
   // Per branch: rounds spent on one branch must not bring another branch closer to the cap pass.
-  const roundId = hash([input.session_id, root, branch])
+  const roundId = hash([input.session_id, root, updated])
   const round = rounds.get(roundId)
   // Code only: rewording the commit message is not a fix attempt.
   const diffKey = hash(risk.reviewed)
@@ -259,8 +266,8 @@ async function main() {
     }
     if (state.count > MAX_ROUNDS) {
       rounds.clear(roundId)
-      settle({ status: 'asked', findings: state.findings })
-      return capped(state.findings, `${state.header}: still failing after ${MAX_ROUNDS} rounds, passed anyway`)
+      settle({ status: 'asked', findings: state.findings, capped: updated })
+      return letThrough(state.findings, `${state.header}: still failing after ${MAX_ROUNDS} rounds, passed anyway`)
     }
     if (!unchanged) rounds.set(roundId, state)
     const blocked = `${state.header}: blocked, round ${state.count}/${MAX_ROUNDS}`
