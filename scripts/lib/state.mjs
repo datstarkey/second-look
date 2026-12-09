@@ -1,6 +1,6 @@
 // Persistent hook state under the plugin data dir: review cache, round counters, and reviewed patches.
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -43,13 +43,21 @@ export const patches = store('patches')
 /** Branches under review since their pull request: { base }, keyed by a hash of branchRef. Rebases do not ungate them. */
 export const branches = store('branches')
 
+const DAY_MS = 86_400_000
+
 /**
  * Live progress of the session's review, for the status module (hooks/status.tsx) to draw. Display only: a failed write is
  * ignored. The file is replaced whole, so a reader never sees half of it. Activity alone is written at most once a second.
+ * Each hook process writes its own <session>.<pid>.json, so concurrent reviews in one session never overwrite each other;
+ * the module picks which to show. Nothing else removes these files, so a day-old one is removed here.
  */
 export function tracker(session) {
   const key = String(session ?? '').replace(/[^\w-]/g, '')
-  const path = join(DATA, 'status', `${key}.json`)
+  const dir = join(DATA, 'status')
+  const path = join(dir, `${key}.${process.pid}.json`)
+  try {
+    for (const f of readdirSync(dir)) if (Date.now() - statSync(join(dir, f)).mtimeMs > DAY_MS) rmSync(join(dir, f), { force: true })
+  } catch {}
   const doc = { pid: process.pid, started: Date.now(), reviewers: {} }
   let last = 0
   let timer
@@ -58,7 +66,7 @@ export function tracker(session) {
     timer = undefined
     last = doc.updated = Date.now()
     try {
-      mkdirSync(dirname(path), { recursive: true })
+      mkdirSync(dir, { recursive: true })
       writeFileSync(`${path}.tmp`, JSON.stringify(doc))
       renameSync(`${path}.tmp`, path)
     } catch {}

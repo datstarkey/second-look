@@ -44,3 +44,21 @@ test('no review leaves the band to the engine', async ($, on) => {
   expect((await ui.find({ type: 'Text' }))?.text).toBe('engine')
   await ui.unmount()
 })
+
+test('a reviewer out of usage drops out of the band once another reviewer succeeded', async ($, on) => {
+  const done = {
+    ...status,
+    done: true,
+    outcome: 'passed',
+    verdict: 'full review by claude (sensitive code: password): pass',
+    reviewers: {
+      claude: { state: 'done', started: 1_000, ended: 30_000, findings: 0 },
+      agy: { state: 'failed', started: 1_000, ended: 5_000, error: 'exit 1: RESOURCE_EXHAUSTED', limited: true },
+    },
+  }
+  on('state.get', () => ({ value: { value: { status: done, now: 40_000 }, version: 1 } }))
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /claude 0m29s 0 findings/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /agy/ })).toBeFalsy()
+  await ui.unmount()
+})

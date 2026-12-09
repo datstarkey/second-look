@@ -297,7 +297,9 @@ async function attempt({ name, path }, prompt, cwd, onActivity) {
 async function reviewOne(provider, prompt, cwd, progress) {
   progress(provider.name, { state: 'running', started: Date.now() })
   const r = await attempt(provider, prompt, cwd, activity => progress(provider.name, { activity }))
-  const end = r.ok ? { state: 'done', findings: r.findings.length } : { state: 'failed', error: r.error.slice(0, 200) }
+  const end = r.ok
+    ? { state: 'done', findings: r.findings.length }
+    : { state: 'failed', error: r.error.slice(0, 200), ...(r.limited && { limited: true }) }
   progress(provider.name, { ...end, ended: Date.now() })
   return r
 }

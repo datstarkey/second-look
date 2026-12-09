@@ -5,7 +5,7 @@ Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, a
 ## Layout
 
 - `hooks/hooks.json`: registers `scripts/gate.mjs` on `Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit`, timeout 960 s, which leaves room after the 900 s review budget. The file tools are matched only to stop the agent writing the bypass file.
-- `hooks/status.tsx`: the mod. It polls the `status/` file once a second and shows it as an AbovePrompt band, a `$.ui.status` line (Workbench mirrors it as a pill) and a toast per event: each reviewer's start and end, then the outcome. Its `$.state` contract is `types/index.d.ts`; `tests/status.test.tsx` runs under `claude plugin test .`.
+- `hooks/status.tsx`: the mod. It polls the session's `status/` files once a second, shows the newest review still running (else the one that finished last) and shows it as an AbovePrompt band, a `$.ui.status` line (Workbench mirrors it as a pill) and a toast per event: each reviewer's start and end, then the outcome. Its `$.state` contract is `types/index.d.ts`; `tests/status.test.tsx` runs under `claude plugin test .`.
 - `scripts/gate.mjs`: hook orchestration. It runs parse, plan (what needs review), triage, review, verify and decide.
 - `scripts/review.mjs`: CLI behind `skills/review/SKILL.md`. It prints a markdown report.
 - `scripts/lib/command.mjs`: shell tokenizer and command classifier. It returns every push and pull request in the command, each with the first earlier step that could change it, or an error, or null.
@@ -18,7 +18,7 @@ Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, a
   - `rounds/`: blocked-round state per session and repository.
   - `patches/`: fingerprints of reviewed branch tips, passed or put to the user, keyed `hash(['tip', fingerprint])` so 0.4 per-commit records are ignored. A record covers the tip's whole tree, never the commits under it: a reviewer saw only the net diff.
   - `branches/`: branches under review since their pull request, with its base, keyed by git common dir and name, so a rebase or amend does not ungate them. A record is `pending` until `gh pr view` shows the pull request open, because the user's prompt or gh can still stop it; when gh cannot answer, a pending branch stays gated.
-  - `status/`: the session's live review progress (`tracker`), replaced whole on each write, for a status mod to draw. Display only: write errors are swallowed.
+  - `status/`: live review progress (`tracker`), one `<session>.<pid>.json` per hook process so concurrent reviews never overwrite each other, replaced whole on each write, removed after a day. Display only: write errors are swallowed. The gate writes a structured `outcome` for the mod; the `verdict` text never carries the bypass path.
 - `schema/findings.schema.json`: the single findings contract. It is passed to `claude --json-schema` and `codex --output-schema`, quoted in the prompt, and enforced again by `parseReview` for reviewers without schema support.
 
 ## Invariants
@@ -61,7 +61,7 @@ Each of these exists because breaking it caused, or would cause, a real failure:
 
 ## Testing
 
-There is no test suite yet. To check detection, call `detect()` from `scripts/lib/command.mjs` directly with tricky command lines. For an end-to-end test:
+`tests/status.test.tsx` covers the status mod; the gate has no test suite yet. To check detection, call `detect()` from `scripts/lib/command.mjs` directly with tricky command lines. For an end-to-end test:
 
 1. Create a throwaway repository with a bare remote, then run `git remote set-head origin main`.
 2. Plant a known bug, such as `=` for `===` in an auth check, or SQL built by concatenation.

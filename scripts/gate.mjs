@@ -27,10 +27,13 @@ const register = () => {
     return `could not record the branch, so its later pushes will not be reviewed: ${e.message}`
   }
 }
-const emit = obj => {
+// outcome is what the status module shows, so it never has to guess from the message. shown is the message as the
+// status file stores it: never the bypass path, which the agent could read there.
+const emit = (obj, outcome = 'passed', shown = obj.systemMessage?.replace(/^second-look: /, '')) => {
   const decision = obj.hookSpecificOutput?.permissionDecision
   const failure = decision !== 'deny' && register()
   if (failure) {
+    shown = `${shown ?? 'pass'} (${failure})`
     const context = [obj.hookSpecificOutput?.additionalContext, `second-look ${failure}. Tell the user.`].filter(Boolean).join('\n\n')
     obj = {
       ...obj,
@@ -38,7 +41,7 @@ const emit = obj => {
       hookSpecificOutput: { hookEventName: 'PreToolUse', ...obj.hookSpecificOutput, additionalContext: context },
     }
   }
-  progress?.set({ done: true, verdict: obj.systemMessage?.replace(/^second-look: /, '') ?? 'pass' })
+  progress?.set({ done: true, outcome, verdict: shown ?? 'pass' })
   process.stdout.write(JSON.stringify(obj))
   process.exit(0)
 }
@@ -48,25 +51,32 @@ const output = (permissionDecision, reason, context) => ({
   ...(context && { additionalContext: context }),
 })
 // No permissionDecision on a pass: "allow" would also skip the user's own permission prompt.
-const pass = (message, context) =>
-  emit({
-    ...(message && { systemMessage: `second-look: ${message}` }),
-    ...(context && { hookSpecificOutput: output(null, null, context) }),
-  })
+const pass = (message, context, outcome) =>
+  emit(
+    {
+      ...(message && { systemMessage: `second-look: ${message}` }),
+      ...(context && { hookSpecificOutput: output(null, null, context) }),
+    },
+    outcome,
+  )
 const unreviewed = (action, why) =>
-  pass(`NOT reviewed: ${why}`, `second-look did not review this ${action}: ${why}. Tell the user it was not reviewed.`)
-const deny = (message, reason) => emit({ systemMessage: `second-look: ${message}`, hookSpecificOutput: output('deny', reason) })
+  pass(`NOT reviewed: ${why}`, `second-look did not review this ${action}: ${why}. Tell the user it was not reviewed.`, 'unreviewed')
+const deny = (message, reason, shown) =>
+  emit({ systemMessage: `second-look: ${message}`, hookSpecificOutput: output('deny', reason) }, 'blocked', shown)
 const split = ({ action, before }) =>
   deny(
     'asked Claude to split the command so the reviewed diff is what lands',
     `This command runs \`${before}\` before the ${action}, so second-look cannot see what will actually land. ` +
       `Run the earlier steps first, then run the ${action} on its own (\`cd\`, \`git add\` and \`git push\` may precede it).`,
   )
-const ask = (message, reason) =>
-  emit({
-    systemMessage: `second-look: ${message}`,
-    hookSpecificOutput: output('ask', reason, `second-look asked the user to decide. Whatever they choose, report this to them:\n${reason}`),
-  })
+const ask = (message, reason, outcome = 'ask') =>
+  emit(
+    {
+      systemMessage: `second-look: ${message}`,
+      hookSpecificOutput: output('ask', reason, `second-look asked the user to decide. Whatever they choose, report this to them:\n${reason}`),
+    },
+    outcome,
+  )
 
 // A pass counts only while its stored findings still pass under the current SECOND_LOOK_BLOCK_AT.
 const settled = entry => entry?.status === 'asked' || (entry?.status === 'passed' && !entry.findings?.some(isBlocking))
@@ -149,7 +159,7 @@ function plan(target, afterPr) {
 async function review(reviewers, args, root) {
   const key = hash([VERSION, reviewers.map(r => r.name), models(), args])
   let results = cache.get(key)
-  if (results) for (const r of reviewers) progress?.reviewer(r.name, { state: 'cached' })
+  if (results) for (const r of results) progress?.reviewer(r.provider, { state: 'cached', findings: r.findings.length, ended: Date.now() })
   else {
     results = await runReview({ providers: reviewers, prompt: buildPrompt(args), cwd: root, progress: progress?.reviewer })
     if (results.every(r => r.ok)) cache.set(key, results)
@@ -246,27 +256,30 @@ async function main() {
       return ask(`${state.header}: still failing after ${MAX_ROUNDS} rounds, your call`, `second-look findings after ${MAX_ROUNDS} fix rounds:\n${list}`)
     }
     if (!unchanged) rounds.set(roundId, state)
+    const blocked = `${state.header}: blocked, round ${state.count}/${MAX_ROUNDS}`
     return deny(
-      `${state.header}: blocked, round ${state.count}/${MAX_ROUNDS}. To override once, run \`touch ${allowFile}\` in your own terminal`,
+      `${blocked}. To override once, run \`touch ${allowFile}\` in your own terminal`,
       `second-look blocked this ${action} (round ${state.count} of ${MAX_ROUNDS}). Fix these, then retry; ` +
         `the fix is checked against these findings.\n${list}\n\n` +
         (unchanged ? 'The change is identical to the one already blocked.\n' : '') +
         'If you believe a finding is wrong, do not retry unchanged and do not work around this hook: explain your reasoning to the user and stop.',
+      blocked,
     )
   }
 
-  // An unchanged retry gets the same verdict without a new review or a new round.
-  if (round?.diffKey === diffKey) return block(round, true)
-
+  // Before the unchanged retry too, so the status shows its verdict, or the override, not the last review's.
   progress = tracker(input.session_id)
   progress.set({ action, tier: risk.tier, reasons: risk.reasons, repo: basename(root) })
+
+  // An unchanged retry gets the same verdict without a new review or a new round.
+  if (round?.diffKey === diffKey) return block(round, true)
 
   let results = []
   try {
     // The light tier is the first reviewer alone, with no fallback: if it fails, the change goes unreviewed.
     results = await review(risk.tier === 'full' ? installed : installed.slice(0, 1), args, root)
   } catch (e) {
-    if (e instanceof DiffTooLarge) return ask(`too large to review`, `second-look could not review this ${action}: ${e.message}.`)
+    if (e instanceof DiffTooLarge) return ask(`too large to review`, `second-look could not review this ${action}: ${e.message}.`, 'unreviewed')
     throw e
   }
   let findings = collect(results)
@@ -309,4 +322,6 @@ async function main() {
   return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, header: header(done) + note })
 }
 
-main().catch(e => pass(`hook error, NOT reviewed: ${e.message}`, `second-look crashed and did not review this command: ${e.message}. Tell the user.`))
+main().catch(e =>
+  pass(`hook error, NOT reviewed: ${e.message}`, `second-look crashed and did not review this command: ${e.message}. Tell the user.`, 'unreviewed'),
+)

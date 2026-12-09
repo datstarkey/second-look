@@ -6,9 +6,11 @@ export type Reviewer = {
   findings?: number
   error?: string
   verifying?: boolean
+  /** Failed for usage or rate limits, which the gate leaves out once another reviewer succeeded. */
+  limited?: boolean
 }
 
-/** What second-look's gate writes to <plugin data>/status/<session id>.json. */
+/** What each second-look gate process writes to <plugin data>/status/<session id>.<pid>.json. */
 export type Status = {
   pid: number
   started: number
@@ -19,6 +21,7 @@ export type Status = {
   repo?: string
   reviewers: Record<string, Reviewer>
   done?: boolean
+  outcome?: 'passed' | 'blocked' | 'ask' | 'unreviewed'
   verdict?: string
 }
 
