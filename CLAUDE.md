@@ -15,7 +15,7 @@ Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, a
 - `scripts/lib/review.mjs`: the provider table, process spawning, output validation and the blocking rule (`isBlocking`).
 - `scripts/lib/state.mjs`: JSON stores under `CLAUDE_PLUGIN_DATA`:
   - `reviews/`: the cache.
-  - `rounds/`: blocked-round state per session and repository.
+  - `rounds/`: blocked-round state per session, repository and branch.
   - `patches/`: fingerprints of reviewed branch tips, passed or put to the user, keyed `hash(['tip', fingerprint])` so 0.4 per-commit records are ignored. A record covers the tip's whole tree, never the commits under it: a reviewer saw only the net diff.
   - `branches/`: branches under review since their pull request, with its base, keyed by git common dir and name, so a rebase or amend does not ungate them. A record is `pending` until `gh pr view` shows the pull request open, because the user's prompt or gh can still stop it; when gh cannot answer, a pending branch stays gated.
   - `status/`: live review progress (`tracker`), one `<session>.<pid>.json` per hook process so concurrent reviews never overwrite each other, replaced whole on each write, removed after a day. Display only: write errors are swallowed. The gate writes a structured `outcome` for the mod; the `verdict` text never carries the bypass path.

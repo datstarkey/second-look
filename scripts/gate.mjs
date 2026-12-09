@@ -81,7 +81,7 @@ const ask = (message, reason, outcome = 'ask') =>
 const capped = (findings, message) =>
   pass(
     message,
-    `second-look let this through after ${MAX_ROUNDS} fix rounds with these findings unresolved. Tell the user:\n${formatFindings(findings)}`,
+    `second-look let this through with these findings unresolved. Tell the user:\n${formatFindings(findings)}`,
   )
 
 // A pass counts only while its stored findings still pass under the current SECOND_LOOK_BLOCK_AT.
@@ -159,7 +159,7 @@ function plan(target, afterPr) {
   const incremental = push && newest > 0 && !pending && !commits.slice(0, newest).some(c => c.merge)
   const range = incremental ? { base: commits[newest].sha, head: branch.head } : branch
   const { diff } = captureDiff(root, { scope: 'branch', ...range })
-  return { target, root, scope, range, tip: commits[0], diff, previous: pending ? baseline.findings : undefined }
+  return { target, root, scope, range, tip: commits[0], diff, branch: ref?.id, previous: pending ? baseline.findings : undefined }
 }
 
 async function review(reviewers, args, root) {
@@ -212,7 +212,7 @@ async function main() {
   // An earlier step may be what creates or changes the repository, as with \`git worktree add\` or \`git init\`.
   if (failures.length) return failures[0].target.before ? split(failures[0].target) : unreviewed(failures[0].target.action, failures[0].why)
   if (!plans.length) return emit({})
-  const [{ target, root, scope, range, tip, diff, asked, previous, multi }] = plans
+  const [{ target, root, scope, range, tip, diff, branch, asked, previous, multi }] = plans
   if (multi) {
     return deny(
       'asked Claude to push one branch at a time',
@@ -224,7 +224,7 @@ async function main() {
   if (asked) {
     // Re-recorded for this action, so landing this push gives the next one a baseline.
     patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked))
-    return capped(asked, 'same change passed at the round cap before')
+    return capped(asked, 'same change let through before')
   }
   const settle = entry => {
     if (tip) patches.set(tipKey(tip, scope), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings) : entry)
@@ -240,7 +240,8 @@ async function main() {
   if (!installed.length) return unreviewed(action, `no reviewer CLI installed (${missing.join(', ')})`)
 
   const intent = commitMessages(root, range)
-  const roundId = hash([input.session_id, root])
+  // Per branch: rounds spent on one branch must not bring another branch closer to the cap pass.
+  const roundId = hash([input.session_id, root, branch])
   const round = rounds.get(roundId)
   // Code only: rewording the commit message is not a fix attempt.
   const diffKey = hash(risk.reviewed)
