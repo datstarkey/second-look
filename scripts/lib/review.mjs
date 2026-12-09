@@ -17,7 +17,12 @@ const CATEGORIES = ['correctness', 'security', 'data-loss', 'concurrency', 'othe
 // Claude first: the light tier runs it alone, and Antigravity, then Codex, must confirm a finding before it blocks.
 const DEFAULT_PROVIDERS = 'claude,agy,codex'
 
-const INSTRUCTION = 'Review the change supplied on stdin. Reply with only the JSON object it describes.'
+// Left to itself, Antigravity can start subagents and read most of the repository: one review took ~290 steps
+// and over 4 minutes, where Codex took 31 s. agy has no setting that turns subagents off, so the instruction asks,
+// with a tool budget as in jasompi/antigravity-reviewers.
+const INSTRUCTION = 'Review the change supplied on stdin. Reply with only the JSON object it describes. ' +
+  'Work alone: do not start subagents. Read only the files the change touches and the code it calls, ' +
+  'at most 15 tool calls in all, issuing independent reads together in one turn. Then answer.'
 const env = name => process.env[`SECOND_LOOK_${name}`]
 const BLOCK_AT = Number(env('BLOCK_AT') ?? 2)
 // One budget for the whole process, reviewers and verifiers together, so the gate reports before its 960 s hook
@@ -25,7 +30,7 @@ const BLOCK_AT = Number(env('BLOCK_AT') ?? 2)
 const DEADLINE = Date.now() + Number(env('TIMEOUT') ?? 900) * 1000
 // A reviewer that streams progress and then goes quiet this long is treated as stuck.
 const STALL_MS = Number(env('STALL') ?? 180) * 1000
-export const models = () => ({ claude: env('CLAUDE_MODEL') ?? 'opus', codex: env('CODEX_MODEL'), agy: env('AGY_MODEL') })
+export const models = () => ({ claude: env('CLAUDE_MODEL') ?? 'opus', codex: env('CODEX_MODEL'), agy: env('AGY_MODEL') ?? 'gemini-4-neon-medium' })
 const modelArgs = (flag, name) => {
   const model = models()[name]
   return model ? [flag, model] : []
@@ -42,8 +47,12 @@ const PROVIDERS = {
     bin: 'claude',
     // The prompt on stdin becomes /code-review's review target. It runs as a forked subagent with Claude Code's
     // normal tools; git is pre-approved, and plugin-registered MCP tools (workbench's run_in_terminal) are denied.
+    // At medium it read one to three files and missed bugs the other reviewers found; high took 110 s, inside agy's time.
+    // --safe-mode drops the user's CLAUDE.md, plugins and hooks (a "be brief, no subagents" rule thinned the review);
+    // the prompt carries the project conventions, and permissions still apply.
     args: () => [
-      '-p', '/code-review medium',
+      '-p', '/code-review high',
+      '--safe-mode',
       ...modelArgs('--model', 'claude'),
       // stream-json prints an event per step, which is what the stall check watches.
       '--output-format', 'stream-json',
@@ -82,6 +91,10 @@ const PROVIDERS = {
     args: outFile => [
       'exec',
       ...modelArgs('-m', 'codex'),
+      // Medium effort found the most real defects in flow-next's reviewer study. The prompt already carries the
+      // project conventions, and an AGENTS.md loaded again can hand the reviewer the project's workflow role.
+      '-c', 'model_reasoning_effort=medium',
+      '-c', 'project_doc_max_bytes=0',
       '--sandbox', 'read-only',
       '--ephemeral',
       '--output-schema', SCHEMA_PATH,

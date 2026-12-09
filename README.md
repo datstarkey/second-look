@@ -2,7 +2,7 @@
 
 Adversarial code review for Claude Code. Before Claude opens a pull request with `gh pr create`, other models review the branch and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings. Once a branch has been reviewed, each later `git push` to it is reviewed too, for the commits it adds. Commits, and pushes of a branch that has not been through a pull request review, are never gated.
 
-Reviewers: **Claude** (Claude Code's `/code-review` at medium effort, headless on Opus), **Antigravity** (Google's `agy` CLI) and **Codex** (`codex exec`, read-only sandbox). Missing CLIs are skipped.
+Reviewers: **Claude** (Claude Code's `/code-review` at high effort, headless on Opus in safe mode, so your own CLAUDE.md, plugins and hooks stay out of it), **Antigravity** (Google's `agy` CLI on Gemini 4 Neon at medium, told to work without subagents) and **Codex** (`codex exec` at medium reasoning effort, read-only sandbox). Missing CLIs are skipped.
 
 ## Install
 
@@ -98,7 +98,7 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 | `SECOND_LOOK_STALL` | `180` | Seconds without output before a streaming reviewer (Claude, Antigravity) is stopped as stuck |
 | `SECOND_LOOK_CLAUDE_MODEL` | `opus` | Model for the Claude reviewer |
 | `SECOND_LOOK_CODEX_MODEL` | Codex default | Model for Codex |
-| `SECOND_LOOK_AGY_MODEL` | CLI default (`gemini-4-neon-high`) | Model for Antigravity; `agy models` lists them |
+| `SECOND_LOOK_AGY_MODEL` | `gemini-4-neon-medium` | Model for Antigravity; `agy models` lists them. Neon High found the same issues in about 50% more time |
 
 ## Prior art
 
