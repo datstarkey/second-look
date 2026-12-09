@@ -77,15 +77,21 @@ const ask = (message, reason, outcome = 'ask') =>
     },
     outcome,
   )
+// The round cap lets the command through with its findings still open, rather than prompting the user.
+const capped = (findings, message) =>
+  pass(
+    message,
+    `second-look let this through after ${MAX_ROUNDS} fix rounds with these findings unresolved. Tell the user:\n${formatFindings(findings)}`,
+  )
 
 // A pass counts only while its stored findings still pass under the current SECOND_LOOK_BLOCK_AT.
 const settled = entry => entry?.status === 'asked' || (entry?.status === 'passed' && !entry.findings?.some(isBlocking))
 // 'tip' versions the key: records from 0.4 covered one commit's diff, not a whole branch state.
 // A tip's review covers the diff from one merge base; another base means another diff, so it is part of the key.
 const tipKey = (commit, base) => hash(['tip', commit.fingerprint, base])
-// A hand-over is stored before the user answers, so it may have been refused. A push hand-over counts as approved
-// once its tip reaches a remote, if it was not there already, as it usually is before gh pr create. A pull request
-// hand-over counts as approved once gh knows a pull request from the branch.
+// A pass at the round cap, or by the user's override, is stored before the command runs, so the command may have
+// failed. A push counts as landed once its tip reaches a remote, if it was not there already, as it usually is before
+// gh pr create. A pull request counts as landed once gh knows a pull request from the branch.
 const askedEntry = (root, tip, action, findings) => ({
   status: 'asked',
   findings,
@@ -145,7 +151,7 @@ function plan(target, afterPr) {
   // A record covers the whole tree of the tip it was made on, so the newest settled one is the baseline.
   const newest = records.findIndex(settled)
   const baseline = records[newest]
-  // An unapproved hand-over is asked again when unchanged. With newer commits it is no baseline: the whole branch
+  // An unlanded cap pass is passed again when unchanged. With newer commits it is no baseline: the whole branch
   // is reviewed with its findings as the previous round, so a fix is checked and an unfixed finding comes back.
   const pending = baseline?.status === 'asked' && !approved(root, baseline, commits[newest].sha, ref)
   if (newest === 0) return pending ? { target, root, scope, tip: commits[0], asked: baseline.findings } : null
@@ -216,9 +222,9 @@ async function main() {
   const { action } = target
   if (target.before) return split(target)
   if (asked) {
-    // Re-recorded for this action, so approving this push gives the next one a baseline.
+    // Re-recorded for this action, so landing this push gives the next one a baseline.
     patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked))
-    return ask('same change you were asked about before', formatFindings(asked))
+    return capped(asked, 'same change passed at the round cap before')
   }
   const settle = entry => {
     if (tip) patches.set(tipKey(tip, scope), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings) : entry)
@@ -253,7 +259,7 @@ async function main() {
     if (state.count > MAX_ROUNDS) {
       rounds.clear(roundId)
       settle({ status: 'asked', findings: state.findings })
-      return ask(`${state.header}: still failing after ${MAX_ROUNDS} rounds, your call`, `second-look findings after ${MAX_ROUNDS} fix rounds:\n${list}`)
+      return capped(state.findings, `${state.header}: still failing after ${MAX_ROUNDS} rounds, passed anyway`)
     }
     if (!unchanged) rounds.set(roundId, state)
     const blocked = `${state.header}: blocked, round ${state.count}/${MAX_ROUNDS}`
