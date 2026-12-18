@@ -13,7 +13,8 @@ const ADVISORY_LIMIT = 5
 // A reviewer out of usage or rate limited, which its CLI reported on exit.
 const limited = r => !r.ok && r.limited
 // Blocking findings per reviewer, summed over the reviewers that answered both rounds, so a reviewer dropping out
-// or coming back does not count as progress or regress.
+// or coming back does not count as progress or regress. With no reviewer in common both sums are 0: the round
+// cannot show progress, so it passes rather than risk an endless loop.
 const compare = (before = {}, now = {}) => {
   const both = Object.keys(now).filter(name => name in before)
   const sum = counts => both.reduce((total, name) => total + counts[name], 0)
@@ -310,7 +311,6 @@ async function main() {
   }
   let findings = collect(results)
   const done = results.filter(r => r.ok).map(r => r.provider)
-  const answered = [...done]
   // A reviewer out of usage is skipped quietly; other failures are reported.
   const failed = results.filter(r => !r.ok && !limited(r)).map(r => `${r.provider} failed: ${r.error}`)
   if (!done.length) return unreviewed(action, results.map(r => `${r.provider} failed: ${r.error}`).join(' | '))
@@ -326,7 +326,6 @@ async function main() {
       if (v.ok) {
         findings.push(...collect([v]))
         done.push(`${verifier.name} (verifying)`)
-        answered.push(verifier.name)
         unverified = []
         break
       }
@@ -347,7 +346,10 @@ async function main() {
       advisory.length && `second-look passed this ${action} with non-blocking findings. Consider them:\n${formatFindings(advisory)}`,
     )
   }
-  const counts = Object.fromEntries(answered.map(name => [name, blocking.filter(f => f.provider === name).length]))
+  // A light round blocks on the first reviewer's findings as confirmed, so they count as its own, whichever verifier answered.
+  const counts = risk.tier === 'light'
+    ? { [done[0]]: blocking.length }
+    : Object.fromEntries(done.map(name => [name, blocking.filter(f => f.provider === name).length]))
   return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, counts, prior: round?.counts, header: header(done) + note })
 }
 
