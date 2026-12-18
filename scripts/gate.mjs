@@ -12,19 +12,6 @@ const MIN_ROUNDS = Number(process.env.SECOND_LOOK_MIN_ROUNDS ?? 3)
 const ADVISORY_LIMIT = 5
 // A reviewer out of usage or rate limited, which its CLI reported on exit.
 const limited = r => !r.ok && r.limited
-// Progress is measured against each reviewer's lowest blocking count so far, summed over the reviewers in this round
-// that have one, so a reviewer dropping out or coming back proves nothing. A blocking round must lower some
-// reviewer's best, so with a fixed set of reviewers the loop ends. No reviewer in common shows no progress.
-const compare = (best = {}, now = {}) => {
-  const both = Object.keys(now).filter(name => name in best)
-  const sum = counts => both.reduce((total, name) => total + counts[name], 0)
-  return [sum(best), sum(now)]
-}
-const lowest = (best = {}, now) => {
-  const merged = { ...best }
-  for (const [name, count] of Object.entries(now)) merged[name] = Math.min(count, merged[name] ?? count)
-  return merged
-}
 const ALLOW_FILE = 'second-look-allow'
 
 // Branches a pull request puts under review: written only when the hook lets the command run, and pending until gh
@@ -279,13 +266,14 @@ async function main() {
       settle({ status: 'asked', findings: state.findings })
       return pass('allowed once by you despite findings', `The user allowed this ${action} despite these second-look findings. Mention them in your summary:\n${list}`)
     }
-    // Past the minimum, a round blocks only while the findings keep falling; once they hold or grow, the fixes are
-    // not converging.
-    const [was, now] = compare(state.prior, state.counts)
-    if (state.count > MIN_ROUNDS && now >= was) {
+    // Past the minimum, a round blocks only below the lowest total the same reviewers reached before. Another mix of
+    // reviewers is not comparable, so a mix seen first blocks. Each blocking round meets a new mix, of which there are
+    // few, or lowers a mix's low, so the loop ends.
+    const now = state.findings.length
+    if (state.count > MIN_ROUNDS && now >= (state.low ?? Infinity)) {
       rounds.clear(roundId)
       settle({ status: 'asked', findings: state.findings, capped: updated })
-      return letThrough(state.findings, `${state.header}: round ${state.count} did not reduce the blocking findings (${was} to ${now}), passed anyway`)
+      return letThrough(state.findings, `${state.header}: round ${state.count} did not reduce the blocking findings (${state.low} to ${now}), passed anyway`)
     }
     if (!unchanged) rounds.set(roundId, state)
     const blocked = `${state.header}: blocked, round ${state.count}`
@@ -351,11 +339,18 @@ async function main() {
       advisory.length && `second-look passed this ${action} with non-blocking findings. Consider them:\n${formatFindings(advisory)}`,
     )
   }
-  // A light round blocks on the first reviewer's findings as confirmed, so they count as its own, whichever verifier answered.
-  const counts = risk.tier === 'light'
-    ? { [done[0]]: blocking.length }
-    : Object.fromEntries(done.map(name => [name, blocking.filter(f => f.provider === name).length]))
-  return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, counts, prior: round?.best, best: lowest(round?.best, counts), header: header(done) + note })
+  // A light round blocks on the first reviewer's findings as confirmed, so they are its own, whichever verifier answered.
+  const mix = (risk.tier === 'light' ? done.slice(0, 1) : [...done]).sort().join()
+  const lows = round?.lows ?? {}
+  const low = lows[mix]
+  return block({
+    count: (round?.count ?? 0) + 1,
+    diffKey,
+    findings: blocking,
+    low,
+    lows: { ...lows, [mix]: Math.min(blocking.length, low ?? blocking.length) },
+    header: header(done) + note,
+  })
 }
 
 main().catch(e =>
