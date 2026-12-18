@@ -8,7 +8,7 @@ import { assessRisk } from './lib/risk.mjs'
 import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
 import { branches, cache, hash, patches, rounds, tracker } from './lib/state.mjs'
 
-const MAX_ROUNDS = Number(process.env.SECOND_LOOK_MAX_ROUNDS ?? 3)
+const MIN_ROUNDS = Number(process.env.SECOND_LOOK_MIN_ROUNDS ?? 3)
 const ADVISORY_LIMIT = 5
 // A reviewer out of usage or rate limited, which its CLI reported on exit.
 const limited = r => !r.ok && r.limited
@@ -266,16 +266,21 @@ async function main() {
       settle({ status: 'asked', findings: state.findings })
       return pass('allowed once by you despite findings', `The user allowed this ${action} despite these second-look findings. Mention them in your summary:\n${list}`)
     }
-    if (state.count > MAX_ROUNDS) {
+    // Past the minimum, a round blocks only with fewer blocking findings than the round before. A count that keeps
+    // falling cannot loop forever; one that holds or grows means the fixes are not converging.
+    if (state.count > MIN_ROUNDS && !(state.findings.length < (state.prior ?? 0))) {
       rounds.clear(roundId)
       settle({ status: 'asked', findings: state.findings, capped: updated })
-      return letThrough(state.findings, `${state.header}: still failing after ${MAX_ROUNDS} rounds, passed anyway`)
+      return letThrough(
+        state.findings,
+        `${state.header}: round ${state.count} did not reduce the blocking findings (${state.prior ?? 0} to ${state.findings.length}), passed anyway`,
+      )
     }
     if (!unchanged) rounds.set(roundId, state)
-    const blocked = `${state.header}: blocked, round ${state.count}/${MAX_ROUNDS}`
+    const blocked = `${state.header}: blocked, round ${state.count}`
     return deny(
       `${blocked}. To override once, run \`touch ${allowFile}\` in your own terminal`,
-      `second-look blocked this ${action} (round ${state.count} of ${MAX_ROUNDS}). Fix these, then retry; ` +
+      `second-look blocked this ${action} (round ${state.count}). Fix these, then retry; ` +
         `the fix is checked against these findings.\n${list}\n\n` +
         (unchanged ? 'The change is identical to the one already blocked.\n' : '') +
         'If you believe a finding is wrong, do not retry unchanged and do not work around this hook: explain your reasoning to the user and stop.',
@@ -335,7 +340,7 @@ async function main() {
       advisory.length && `second-look passed this ${action} with non-blocking findings. Consider them:\n${formatFindings(advisory)}`,
     )
   }
-  return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, header: header(done) + note })
+  return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, prior: round?.findings.length, header: header(done) + note })
 }
 
 main().catch(e =>
