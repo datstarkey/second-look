@@ -12,6 +12,13 @@ const MIN_ROUNDS = Number(process.env.SECOND_LOOK_MIN_ROUNDS ?? 3)
 const ADVISORY_LIMIT = 5
 // A reviewer out of usage or rate limited, which its CLI reported on exit.
 const limited = r => !r.ok && r.limited
+// Blocking findings per reviewer, summed over the reviewers that answered both rounds, so a reviewer dropping out
+// or coming back does not count as progress or regress.
+const compare = (before = {}, now = {}) => {
+  const both = Object.keys(now).filter(name => name in before)
+  const sum = counts => both.reduce((total, name) => total + counts[name], 0)
+  return [sum(before), sum(now)]
+}
 const ALLOW_FILE = 'second-look-allow'
 
 // Branches a pull request puts under review: written only when the hook lets the command run, and pending until gh
@@ -268,13 +275,11 @@ async function main() {
     }
     // Past the minimum, a round blocks only with fewer blocking findings than the round before. A count that keeps
     // falling cannot loop forever; one that holds or grows means the fixes are not converging.
-    if (state.count > MIN_ROUNDS && !(state.findings.length < (state.prior ?? 0))) {
+    const [was, now] = compare(state.prior, state.counts)
+    if (state.count > MIN_ROUNDS && now >= was) {
       rounds.clear(roundId)
       settle({ status: 'asked', findings: state.findings, capped: updated })
-      return letThrough(
-        state.findings,
-        `${state.header}: round ${state.count} did not reduce the blocking findings (${state.prior ?? 0} to ${state.findings.length}), passed anyway`,
-      )
+      return letThrough(state.findings, `${state.header}: round ${state.count} did not reduce the blocking findings (${was} to ${now}), passed anyway`)
     }
     if (!unchanged) rounds.set(roundId, state)
     const blocked = `${state.header}: blocked, round ${state.count}`
@@ -305,6 +310,7 @@ async function main() {
   }
   let findings = collect(results)
   const done = results.filter(r => r.ok).map(r => r.provider)
+  const answered = [...done]
   // A reviewer out of usage is skipped quietly; other failures are reported.
   const failed = results.filter(r => !r.ok && !limited(r)).map(r => `${r.provider} failed: ${r.error}`)
   if (!done.length) return unreviewed(action, results.map(r => `${r.provider} failed: ${r.error}`).join(' | '))
@@ -320,6 +326,7 @@ async function main() {
       if (v.ok) {
         findings.push(...collect([v]))
         done.push(`${verifier.name} (verifying)`)
+        answered.push(verifier.name)
         unverified = []
         break
       }
@@ -340,7 +347,8 @@ async function main() {
       advisory.length && `second-look passed this ${action} with non-blocking findings. Consider them:\n${formatFindings(advisory)}`,
     )
   }
-  return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, prior: round?.findings.length, header: header(done) + note })
+  const counts = Object.fromEntries(answered.map(name => [name, blocking.filter(f => f.provider === name).length]))
+  return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, counts, prior: round?.counts, header: header(done) + note })
 }
 
 main().catch(e =>
