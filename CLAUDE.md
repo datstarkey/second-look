@@ -73,6 +73,6 @@ Each of these exists because breaking it caused, or would cause, a real failure:
      | CLAUDE_PLUGIN_DATA=<scratch> node scripts/gate.mjs
    ```
 
-4. Check the full sequence: `git commit` and the first `git push -u origin HEAD` produce no output; `gh pr create` reviews and records the branch; a planted bug in a new commit blocks the next `git push`, an unchanged retry keeps the same round, a fix passes; `git commit -m x && git push` on the reviewed branch is denied. Setting `SECOND_LOOK_MIN_ROUNDS=0` exercises the pass at the round cap.
+4. Check the full sequence: `git commit` and the first `git push -u origin HEAD` produce no output; `gh pr create` reviews and records the branch; a planted bug in a new commit blocks the next `git push`, an unchanged retry keeps the same round, a fix passes; `git commit -m x && git push` on the reviewed branch is denied. With `SECOND_LOOK_MIN_ROUNDS=0`, a second round that does not fix anything passes at the round cap.
 
 Run `claude plugin validate .` and `claude plugin test .` before every release.
