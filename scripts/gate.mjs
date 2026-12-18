@@ -12,13 +12,18 @@ const MIN_ROUNDS = Number(process.env.SECOND_LOOK_MIN_ROUNDS ?? 3)
 const ADVISORY_LIMIT = 5
 // A reviewer out of usage or rate limited, which its CLI reported on exit.
 const limited = r => !r.ok && r.limited
-// Blocking findings per reviewer, summed over the reviewers that answered both rounds, so a reviewer dropping out
-// or coming back does not count as progress or regress. With no reviewer in common both sums are 0: the round
-// cannot show progress, so it passes rather than risk an endless loop.
-const compare = (before = {}, now = {}) => {
-  const both = Object.keys(now).filter(name => name in before)
+// Progress is measured against each reviewer's lowest blocking count so far, summed over the reviewers in this round
+// that have one, so a reviewer dropping out or coming back proves nothing. A blocking round must lower some
+// reviewer's best, so with a fixed set of reviewers the loop ends. No reviewer in common shows no progress.
+const compare = (best = {}, now = {}) => {
+  const both = Object.keys(now).filter(name => name in best)
   const sum = counts => both.reduce((total, name) => total + counts[name], 0)
-  return [sum(before), sum(now)]
+  return [sum(best), sum(now)]
+}
+const lowest = (best = {}, now) => {
+  const merged = { ...best }
+  for (const [name, count] of Object.entries(now)) merged[name] = Math.min(count, merged[name] ?? count)
+  return merged
 }
 const ALLOW_FILE = 'second-look-allow'
 
@@ -274,8 +279,8 @@ async function main() {
       settle({ status: 'asked', findings: state.findings })
       return pass('allowed once by you despite findings', `The user allowed this ${action} despite these second-look findings. Mention them in your summary:\n${list}`)
     }
-    // Past the minimum, a round blocks only with fewer blocking findings than the round before. A count that keeps
-    // falling cannot loop forever; one that holds or grows means the fixes are not converging.
+    // Past the minimum, a round blocks only while the findings keep falling; once they hold or grow, the fixes are
+    // not converging.
     const [was, now] = compare(state.prior, state.counts)
     if (state.count > MIN_ROUNDS && now >= was) {
       rounds.clear(roundId)
@@ -350,7 +355,7 @@ async function main() {
   const counts = risk.tier === 'light'
     ? { [done[0]]: blocking.length }
     : Object.fromEntries(done.map(name => [name, blocking.filter(f => f.provider === name).length]))
-  return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, counts, prior: round?.counts, header: header(done) + note })
+  return block({ count: (round?.count ?? 0) + 1, diffKey, findings: blocking, counts, prior: round?.best, best: lowest(round?.best, counts), header: header(done) + note })
 }
 
 main().catch(e =>
