@@ -113,6 +113,11 @@ test('an earlier step that can change what lands is reported', () => {
   assert.equal(before('> file && gh pr create'), '>')
 })
 
+test('a word that is only a quote or an operator does not confuse the parser', () => {
+  for (const word of [`"'"`, "'>'", "'&'", "''"]) for (const ps of [false, true]) assert.equal(targets(`${word}; gh pr create`, ps).length, 1, word)
+  assert.equal(targets("\\'; gh pr create").length, 1)
+})
+
 test('text that only mentions a gated command is ignored', () => {
   for (const c of [
     'echo "gh pr create"',
@@ -140,9 +145,9 @@ test('PowerShell', () => {
   assert.deepEqual(targets('git log --since "$((Get-Date).AddDays(-1))"; gh pr create', true)[0].base, undefined)
   assert.equal(targets('gh pr create --body @"\nit\'s "$(git commit -qam x)"\n"@ --base dev', true)[0].before, 'git commit -qam x')
   assert.deepEqual(targets('gh pr create --body "$(Get-Content body.md -Raw)"', true), [PR])
-  for (const value of ["(Get-Date).ToString('yyyy')", '(Get-Content a.json | ConvertFrom-Json).version', '$env:PR_BODY', '$x.title', "[DateTime]::Now.AddDays(-1).ToString('yyyy/MM')", 'git log --format=%s | % { "- $_" } | Out-String', 'foreach ($c in $all) { "- $c" }', "$(git log --format=%s) -join ', '", "$(Get-Content docs/body.md) -join ' '", '$env:BASE+"/path=x"', '$map["docs/a.md"]', "[string]'a/b'", "(git log) + 'x'", "'=' * 40"])
+  for (const value of ["(Get-Date).ToString('yyyy')", '(Get-Content a.json | ConvertFrom-Json).version', '$env:PR_BODY', '$x.title', "[DateTime]::Now.AddDays(-1).ToString('yyyy/MM')", 'git log --format=%s | % { "- $_" } | Out-String', 'foreach ($c in $all) { "- $c" }', "$(git log --format=%s) -join ', '", "$(Get-Content docs/body.md) -join ' '", '$env:BASE+"/path=x"', '$map["docs/a.md"]', "[string]'a/b'", "(git log) + 'x'", '(Get-Content a.json | ConvertFrom-Json).scripts.test', "(Get-Date).Date.ToString('yyyy')", '(gh pr view --json commits | ConvertFrom-Json).commits[0].oid', "(Get-Date).'a/b'+'x'", "'=' * 40"])
     assert.deepEqual(targets(`gh pr create --body "$(${value})"`, true), [PR], value)
-  for (const step of ['& $script', '. ./body.ps1', '."./body.ps1"', '.\\my` body.ps1', '% { git commit -am x }', '$x = git commit -am x', '$x += git commit -am x', '$x=git commit -am x', '.git/hooks/x', '& git commit -am x', '$x.Add((git commit -am x))', "& 'git' commit -am x"])
+  for (const step of ['& $script', '. ./body.ps1', '."./body.ps1"', '.\\my` body.ps1', '% { git commit -am x }', '$x = git commit -am x', '$x += git commit -am x', '$x=git commit -am x', '($x).a = git commit -am x', '.git/hooks/x', '& git commit -am x', '$x.Add((git commit -am x))', "& 'git' commit -am x"])
     assert.ok(targets(`gh pr create --body "$(${step})"`, true)[0].before, step)
   assert.deepEqual(targets('& gh pr create', true), [PR])
   assert.deepEqual(targets('C:\\Program` Files\\Git\\git.exe push', true), [PUSH])

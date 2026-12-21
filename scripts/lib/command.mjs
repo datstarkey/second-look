@@ -16,9 +16,9 @@ const REDIRECT = '>'
 // PowerShell's call operator, which runs the program a variable names. Kept so `& $x` differs from the expression `$x`.
 const CALL = '&'
 // Marks a PowerShell command that starts with a value, which is an expression and not a program: `'text'`, `$x.title`,
-// `[DateTime]::Now`, `-1`, or what follows a `(...)` group, such as `.version` or `+ 1`.
-const EXPRESSION = "'"
-const VALUE = /^([$[@\d-]|\.\w+$|[+*/,]$)/
+// `[DateTime]::Now`, `-1`, or what follows a `(...)` group, such as `.commits[0].oid`. No shell word can hold a NUL.
+const EXPRESSION = '\0'
+const VALUE = /^[$[@\d-]/
 
 /**
  * @returns {{ nodes: object[], end: number }} the commands from `start` to the unquoted `close`, or to the end of the
@@ -36,12 +36,13 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
   let quoted = false
   let isString = false
   let assigns = false
+  let afterGroup = false
   let quote = null
   let ansi = false
   let dropWord = false
   const esc = ps ? '`' : '\\'
   const endWord = () => {
-    if (inWord && !dropWord) argv.push(...(ps && !argv.length && (isString || (VALUE.test(word) && !assigns)) ? [EXPRESSION, word] : [word]))
+    if (inWord && !dropWord) argv.push(...(ps && !argv.length && (isString || afterGroup || (VALUE.test(word) && !assigns)) ? [EXPRESSION, word] : [word]))
     dropWord &&= !inWord
     word = ''
     inWord = false
@@ -55,6 +56,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
     argv = []
     subs = []
     dropWord = false
+    afterGroup = false
   }
   const doubled = () => quote === '"' || (inDouble && !quote)
   // The word keeps the substitution's own text, so a computed argument can be told from a literal one.
@@ -156,6 +158,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
       const inner = split(line, ps, i + 1, { close: ')', heredocs })
       // PowerShell's parentheses only group: a `cd` inside them lasts.
       nodes.push(...(ps ? inner.nodes : [{ scope: inner.nodes }]))
+      afterGroup = true
       i = inner.end
     } else if (ps && c === '&' && next !== '&' && !argv.length && !inWord) {
       argv.push(CALL)
@@ -356,7 +359,7 @@ const onlyText = argv => TEXT.has(argv[0]) || readsGitHub(argv) || (argv[0] === 
 function classify(argv, moved) {
   const [name] = argv
   if (CD.has(name)) return { kind: 'cd', dir: argv.find((a, n) => n > 0 && !a.startsWith('-')) }
-  if (HARMLESS.has(name === EXPRESSION ? argv[1].toLowerCase() : name)) return { kind: 'prep' }
+  if (HARMLESS.has(name === EXPRESSION ? argv[1]?.toLowerCase() : name)) return { kind: 'prep' }
   const pr = name === 'gh' && ghCreateArgs(argv)
   if (pr) {
     const { B: base, H: branch, help } = ghOptions(pr)
