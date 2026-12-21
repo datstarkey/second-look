@@ -13,6 +13,8 @@ const ASSIGNMENT = /^[A-Za-z_]\w*=/
 const SEPARATORS = ';|&\n)'
 // Stands in for a command that is only a redirection, such as `> file`, which truncates a file.
 const REDIRECT = '>'
+// PowerShell's call operator, which runs the program a variable names. Kept so `& $x` differs from the expression `$x`.
+const CALL = '&'
 
 /**
  * @returns {{ nodes: object[], end: number }} the commands from `start` to the unquoted `close`, or to the end of the
@@ -145,6 +147,8 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
       // PowerShell's parentheses only group: a `cd` inside them lasts.
       nodes.push(...(ps ? inner.nodes : [{ scope: inner.nodes }]))
       i = inner.end
+    } else if (ps && c === '&' && next !== '&' && !argv.length && !inWord) {
+      argv.push(CALL)
     } else if (SEPARATORS.includes(c) || ('{}'.includes(c) && (ps || (!inWord && (c === '}' || /\s/.test(next ?? ' ')))))) {
       // Bash groups with a brace only when it is a word of its own, unlike those of `@{u}` and `{a,b}`.
       endCmd()
@@ -180,7 +184,7 @@ const programName = word => word.replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat
 
 /** The command without its prefixes and wrappers, or null, and the directory `env -C` runs it in. */
 function normalize(argv) {
-  if (argv[0] === REDIRECT && argv.length > 1) argv = argv.slice(1)
+  if ((argv[0] === REDIRECT && argv.length > 1) || (argv[0] === CALL && !argv[1]?.startsWith('$'))) argv = argv.slice(1)
   let i = 0
   let dir
   for (;;) {
@@ -256,7 +260,7 @@ function parsePush(args, moved) {
       positional.push(...args.slice(i + 1))
       break
     }
-    if (/^(--delete|--dry-run)$/.test(a) || /^-[a-zA-Z]*[dn]/.test(a)) return null
+    if (/^(--delete|--dry-run|--help|-h)$/.test(a) || /^-[a-zA-Z]*[dn]/.test(a)) return null
     if (/^(--all|--mirror|--branches)$/.test(a)) every = true
     if (a === '--tags') tags = true
     if (PUSH_VALUE_OPTS.has(a)) i++
@@ -286,7 +290,7 @@ function parsePush(args, moved) {
 
 // The options of gh pr create that take a value, with their short forms.
 const GH_VALUE_OPTS = {
-  assignee: 'a', base: 'B', body: 'b', 'body-file': 'F', head: 'H', label: 'l', milestone: 'm', project: 'p', recover: 'recover',
+  assignee: 'a', attach: 'attach', base: 'B', body: 'b', 'body-file': 'F', head: 'H', label: 'l', milestone: 'm', project: 'p', recover: 'recover',
   repo: 'R', reviewer: 'r', template: 'T', title: 't',
 }
 
@@ -295,9 +299,10 @@ function ghOptions(args) {
   const found = {}
   for (let i = 0; i < args.length; i++) {
     const [, long, longValue] = /^--([\w-]+)(?:=(.*))?$/s.exec(args[i]) ?? []
-    const [, short, shortValue] = /^-[defw]*([aBbFHlmpRrTt])=?(.*)$/s.exec(args[i]) ?? []
+    const [, short, attached] = /^-[defw]*([aBbFHlmpRrTt])(.*)$/s.exec(args[i]) ?? []
     const name = short ?? (Object.hasOwn(GH_VALUE_OPTS, long ?? '') ? GH_VALUE_OPTS[long] : null)
-    if (name) found[name] = (long ? longValue : shortValue || undefined) ?? args[++i]
+    if (name) found[name] = (long ? longValue : attached ? attached.replace(/^=/, '') : undefined) ?? args[++i]
+    else if (long === 'help' || args[i] === '-h') found.help = true
   }
   return found
 }
@@ -328,11 +333,14 @@ const HARMLESS = new Set(['$?', '$lastexitcode', 'true', 'false', 'test', '[', '
 // Inside a command substitution these only produce text, as in `--body "$(cat <<EOF ...)"`.
 const TEXT = new Set(
   ('cat echo printf date pwd basename dirname head tail grep rg jq sed awk tr cut sort uniq wc ls seq which uname whoami hostname ' +
-    'get-content gc get-date get-location get-childitem join-path out-string write-output select-object select-string').split(' '),
+    'get-content gc get-date get-location get-childitem join-path out-string write-output select-object select-string ' +
+    'convertfrom-json convertto-json where-object foreach-object sort-object measure-object').split(' '),
 )
+// PowerShell's `$env:TITLE`, `$x.title`, or the `.version` after a `(...)` group; not `$x = ...`.
+const isExpression = ([name, next = '']) => /^[.$][^=]*$/.test(name) && !/^[-+*/%?]*=/.test(next)
 const readsGitHub = ([name, noun, verb, ...args]) =>
   name === 'gh' && (/^(view|list|status|token|diff|checks)$/.test(verb) || (noun === 'api' && ![verb, ...args].some(a => /^(-X|--method|-f|-F|--field|--raw-field|--input)/.test(a))))
-const onlyText = argv => TEXT.has(argv[0]) || readsGitHub(argv)
+const onlyText = (argv, ps) => TEXT.has(argv[0]) || readsGitHub(argv) || (ps && isExpression(argv))
 
 /** moved: the command runs in another directory than the substitutions in its arguments. */
 function classify(argv, moved) {
@@ -341,9 +349,10 @@ function classify(argv, moved) {
   if (HARMLESS.has(name)) return { kind: 'prep' }
   const pr = name === 'gh' && ghCreateArgs(argv)
   if (pr) {
-    const { B: base, H: branch } = ghOptions(pr)
+    const { B: base, H: branch, help } = ghOptions(pr)
+    if (help) return { kind: 'prep' }
     const head = literal(branch, moved)
-    const target = { kind: 'publish', action: 'open a pull request', base: base && `origin/${base}`, head: head === 'HEAD' || head?.includes(':') ? undefined : head }
+    const target = { kind: 'publish', action: 'open a pull request', base: base ? `origin/${base}` : undefined, head: head === 'HEAD' || head?.includes(':') ? undefined : head }
     return isComputed(base) || isComputed(head) ? { ...target, computed: true } : target
   }
   if (name !== 'git') return { kind: 'other' }
@@ -375,7 +384,7 @@ export function detect(command, { cwd, ps }) {
       }
       const c = argv ? classify(argv, moved) : { kind: 'prep' }
       if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, expandHome(c.dir)) : dir
-      else if (c.kind === 'other' && !(text && onlyText(argv))) before ??= argv.join(' ')
+      else if (c.kind === 'other' && !(text && onlyText(argv, ps))) before ??= argv.join(' ')
       else if (c.kind === 'publish') {
         const { kind, dir: at, ...rest } = c
         targets.push({ ...rest, cwd: at ? resolvePath(here, expandHome(at)) : here, before })

@@ -73,6 +73,8 @@ const one = {
   'gh pr create --head "$(git branch --show-current)"': PR,
   'gh pr create --base "$BASE"': { ...PR, base: 'origin/$BASE', computed: true },
   'gh pr create --title "-Handle errors" -b "--base x" --head feat': { ...PR, head: 'feat' },
+  'gh pr create --head feat --attach -Home.png -b= --base dev': { ...PR, base: 'origin/dev', head: 'feat' },
+  'gh pr create --title --help': PR,
   'gh pr create --base= --title x --base two': { ...PR, base: 'origin/two' },
   // Pushes
   'git push': PUSH,
@@ -119,6 +121,8 @@ test('text that only mentions a gated command is ignored', () => {
     'cat <<EOF\ngh pr create\nEOF',
     '# gh pr create',
     'gh pr list',
+    'gh pr create --help',
+    'git push -h',
     'git push --delete origin x',
     'git push origin :$BRANCH',
     'git push origin "refs/tags/v$VERSION"',
@@ -134,6 +138,11 @@ test('PowerShell', () => {
   assert.deepEqual(targets('git log --since "$((Get-Date).AddDays(-1))"; gh pr create', true)[0].base, undefined)
   assert.equal(targets('gh pr create --body @"\nit\'s "$(git commit -qam x)"\n"@ --base dev', true)[0].before, 'git commit -qam x')
   assert.deepEqual(targets('gh pr create --body "$(Get-Content body.md -Raw)"', true), [PR])
+  for (const value of ["(Get-Date).ToString('yyyy')", '(Get-Content a.json | ConvertFrom-Json).version', '$env:PR_BODY', '$x.title'])
+    assert.deepEqual(targets(`gh pr create --body "$(${value})"`, true), [PR], value)
+  for (const step of ['& $script', '$x = git commit -am x', '$x += git commit -am x', '& git commit -am x'])
+    assert.ok(targets(`gh pr create --body "$(${step})"`, true)[0].before, step)
+  assert.deepEqual(targets('& gh pr create', true), [PR])
   assert.deepEqual(targets('$b = @"\nUse `$( and `$(don\'t) \n"@\n gh pr create --body $b --base dev', true).map(t => t.base), ['origin/dev'])
   assert.deepEqual(targets('gh pr create --body @"\nUse `$(npm test) here\n"@ --base dev', true), [{ ...PR, base: 'origin/dev' }])
   assert.equal(targets('gh pr create --body @"\nit\'s\n"@ --base dev', true)[0].base, 'origin/dev')
