@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const GATE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'gate.mjs')
+const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts')
 
 // Each stub logs its prompt, then answers with the findings in <name>.json, or fails when there is no such file.
 const REVIEWER = name => `#!/usr/bin/env node
@@ -22,9 +22,7 @@ const fs = require('node:fs')
 const file = ${JSON.stringify('DIR')} + '/pr.json'
 if (!fs.existsSync(file)) { console.error('no pull requests found for branch'); process.exit(1) }
 const pr = JSON.parse(fs.readFileSync(file, 'utf8'))
-const args = process.argv.slice(2)
-const jq = args[args.indexOf('--jq') + 1]
-console.log(jq === '.state' ? pr.state : JSON.stringify(pr))
+console.log(JSON.stringify(pr))
 `
 
 export const finding = over => ({
@@ -37,10 +35,13 @@ export function sandbox(t) {
   const at = name => join(dir, name)
   const repo = at('repo')
   mkdirSync(at('bin'))
-  for (const [name, source] of [['claude', REVIEWER('claude')], ['agy', REVIEWER('agy')], ['gh', GH]]) {
+  const program = (name, source) => {
     writeFileSync(at(`bin/${name}`), source.replace('"DIR"', JSON.stringify(dir)))
     chmodSync(at(`bin/${name}`), 0o755)
   }
+  program('claude', REVIEWER('claude'))
+  program('agy', REVIEWER('agy'))
+  program('gh', GH)
   const env = {
     ...process.env,
     PATH: `${at('bin')}${delimiter}${process.env.PATH}`,
@@ -72,14 +73,18 @@ export function sandbox(t) {
     repo,
     git,
     commit,
+    /** Replaces a stub with another script; "DIR" in it becomes the sandbox's folder. */
+    program,
     /** What a stub reviewer answers from now on; null makes it fail. */
     reviewer: (name, findings) => (findings ? writeFileSync(at(`${name}.json`), JSON.stringify(findings)) : rmSync(at(`${name}.json`), { force: true })),
     /** The pull request gh reports, or null for none. */
     pr: value => (value ? writeFileSync(at('pr.json'), JSON.stringify(value)) : rmSync(at('pr.json'), { force: true })),
     prompts: name => (existsSync(at(`${name}.log`)) ? readFileSync(at(`${name}.log`), 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []),
+    /** Runs the manual review and returns its report. */
+    review: async (...args) => text(spawn(process.execPath, [join(SCRIPTS, 'review.mjs'), ...args], { cwd: repo, env, stdio: ['ignore', 'pipe', 'inherit'] }).stdout),
     /** Runs the hook on a command: { decision, reason, message, context }. */
     gate: async (command, extra = {}) => {
-      const child = spawn(process.execPath, [GATE], { env: { ...env, ...extra }, stdio: ['pipe', 'pipe', 'inherit'] })
+      const child = spawn(process.execPath, [join(SCRIPTS, 'gate.mjs')], { env: { ...env, ...extra }, stdio: ['pipe', 'pipe', 'inherit'] })
       child.stdin.end(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: repo, session_id: 's' }))
       const out = JSON.parse((await text(child.stdout)) || '{}')
       const h = out.hookSpecificOutput ?? {}

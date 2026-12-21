@@ -161,7 +161,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
       nodes.push(...(ps ? inner.nodes : [{ scope: inner.nodes }]))
       afterGroup = true
       i = inner.end
-    } else if (ps && c === '&' && next !== '&' && line[i - 1] !== '&' && !argv.length && !inWord) {
+    } else if (ps && c === '&' && line[i - 1] !== '&' && !argv.length && !inWord && !/^&(&|\s*\{)/.test(line.slice(i))) {
       argv.push(CALL)
     } else if (SEPARATORS.includes(c) || ('{}'.includes(c) && (ps || (!inWord && (c === '}' || /\s/.test(next ?? ' ')))))) {
       // Bash groups with a brace only when it is a word of its own, unlike those of `@{u}` and `{a,b}`.

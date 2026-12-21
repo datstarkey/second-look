@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const BAND = {
   plugin: 'second-look',
@@ -61,4 +61,51 @@ test('a reviewer out of usage drops out of the band once another reviewer succee
   expect(await ui.find({ type: 'Text', text: /claude 0m29s 0 findings/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /agy/ })).toBeFalsy()
   await ui.unmount()
+})
+
+test('the timer shows a running review, toasts each step once and clears after the end', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000 })
+  const entry = (name: string, kind: 'file' | 'dir') => ({ name, kind, size: 1, mtimeMs: 0, isLink: false })
+  const toasts: string[] = []
+  const lines: (string | undefined)[] = []
+  let file: object = { ...status, reviewers: { claude: { state: 'running', started: 1_000 } } }
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 's1' }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home' : undefined }))
+  on('fs.list', (_, e) => ({
+    value: e.path.endsWith('/status')
+      ? [entry('s1.1.json', 'file'), entry('other.1.json', 'file')]
+      : [entry('second-look-x', 'dir')],
+  }))
+  on('fs.read', () => ({ value: JSON.stringify(file) }))
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.status', (_, e) => {
+    lines.push(e.text)
+    return { value: undefined }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(2_000)
+  expect(toasts).toEqual(['claude review started'])
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /full review of open a pull request in repo/ })).toBeTruthy()
+  await ui.unmount()
+
+  file = {
+    ...status,
+    updated: 3_000,
+    done: true,
+    outcome: 'blocked',
+    verdict: 'blocked, round 1',
+    reviewers: { claude: { state: 'done', started: 1_000, ended: 3_000, findings: 1 } },
+  }
+  await clock.advance(2_000)
+  expect(toasts).toEqual(['claude review started', 'claude finished · 1 finding', 'Review blocked · 1 finding'])
+  expect(lines.at(-1)).toBe('review: blocked · 1 finding')
+  await clock.advance(40_000)
+  expect(lines.at(-1)).toBe(undefined)
+  expect(toasts.length).toBe(3)
 })

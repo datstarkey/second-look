@@ -83,7 +83,7 @@ export const register: Register = on => {
     const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
     const config = (await $.env.get('CLAUDE_CONFIG_DIR')) || `${home}/.claude`
     const data = `${config}/plugins/data`
-    let shown = false
+    let wasVisible = false
     let line: string | undefined
     const toasted = new Set<string>()
     const toast = (id: string, text: string) => {
@@ -96,8 +96,8 @@ export const register: Register = on => {
       const now = await $.clock.now()
       const status = await latest($, data, await $.session.id(), now)
       const visible = status !== null && (status.done ? now - status.updated < SHOW_DONE_MS : now - status.started < HOOK_LIMIT_MS)
-      if (!visible && !shown) return
-      shown = visible
+      if (!visible && !wasVisible) return
+      wasVisible = visible
       const text = visible ? pill(status) : undefined
       if (text !== line) $.ui.status((line = text))
       if (visible) {

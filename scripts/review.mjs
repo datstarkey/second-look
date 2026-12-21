@@ -53,7 +53,8 @@ if (links.length) {
   console.log(`\`\`\`\n${links.map(linkCommand).join('\n')}\n\`\`\`\n`)
 }
 
-const { diff, range } = captureDiff(root, { ...opt, untracked: true })
+const { diff, range, nested } = captureDiff(root, opt)
+if (nested?.length) console.log(`Not reviewed, repositories of their own: ${nested.join(', ')}\n`)
 if (!diff.trim()) {
   console.log(`No changes in scope "${opt.scope}".`)
   process.exit(0)

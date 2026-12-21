@@ -24,12 +24,17 @@ const INSTRUCTION = 'Review the change supplied on stdin. Reply with only the JS
   'Work alone: do not start subagents. Read only the files the change touches and the code it calls, ' +
   'at most 15 tool calls in all, issuing independent reads together in one turn. Then answer.'
 const env = name => process.env[`SECOND_LOOK_${name}`]
-const BLOCK_AT = Number(env('BLOCK_AT') ?? 3)
+/** A numeric setting. One that is unset or not a number is the fallback: NaN would silently switch a limit off. */
+export const setting = (name, fallback) => {
+  const n = parseFloat(env(name))
+  return Number.isFinite(n) ? n : fallback
+}
+const BLOCK_AT = setting('BLOCK_AT', 3)
 // One budget for the whole process, reviewers and verifiers together, so the gate reports before its 960 s hook
 // limit. Set at import, which is when the hook or the skill started.
-const DEADLINE = Date.now() + Number(env('TIMEOUT') ?? 900) * 1000
+const DEADLINE = Date.now() + setting('TIMEOUT', 900) * 1000
 // A reviewer that streams progress and then goes quiet this long is treated as stuck.
-const STALL_MS = Number(env('STALL') ?? 180) * 1000
+const STALL_MS = setting('STALL', 180) * 1000
 export const models = () => ({ claude: env('CLAUDE_MODEL') ?? 'opus', codex: env('CODEX_MODEL'), agy: env('AGY_MODEL') ?? 'gemini-4-neon-medium' })
 const modelArgs = (flag, name) => {
   const model = models()[name]
@@ -165,6 +170,15 @@ const quoteWin = s => `"${String(s).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)
 // Reviewers must not re-trigger this plugin's own hook if they ever run git.
 const childEnv = () => ({ ...process.env, SECOND_LOOK: 'off' })
 
+/** A process and everything it started, as `taskkill /T` finds them: npm's codex is a wrapper around the real program. */
+function processTree(pid) {
+  const { stdout } = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' })
+  const rows = (stdout ?? '').split('\n').map(line => line.trim().split(/\s+/).map(Number))
+  const tree = [pid]
+  for (const parent of tree) tree.push(...rows.filter(row => row[1] === parent).map(row => row[0]))
+  return tree
+}
+
 function run(path, args, { input, cwd, timeoutMs, stallMs, onData = () => {} }) {
   return new Promise(resolve => {
     // npm installs .cmd shims on Windows, which only start through a shell.
@@ -178,7 +192,15 @@ function run(path, args, { input, cwd, timeoutMs, stallMs, onData = () => {} }) 
     let stalled = false
     const kill = () => {
       if (WIN) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
-      else child.kill('SIGKILL')
+      else
+        for (const pid of processTree(child.pid)) {
+          try {
+            process.kill(pid, 'SIGKILL')
+          } catch {}
+        }
+      // 'close' waits for every holder of the pipes, which can include a process that left the tree.
+      child.stdout.destroy()
+      child.stderr.destroy()
     }
     const timer = setTimeout(() => {
       timedOut = true
@@ -194,6 +216,9 @@ function run(path, args, { input, cwd, timeoutMs, stallMs, onData = () => {} }) 
       }, stallMs)
     }
     alive()
+    // Whole characters: a chunk can end inside one.
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
     child.stdout.on('data', d => {
       stdout += d
       alive()
@@ -234,9 +259,7 @@ function validFinding(f) {
 
 /** Throws on anything off-schema, so a malformed review counts as incomplete instead of clean. */
 export function parseReview(text) {
-  let data = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1))
-  // claude -p --output-format json wraps the answer in a result envelope.
-  if (data.type === 'result') data = data.structured_output ?? parseReview(data.result ?? '')
+  const data = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1))
   if (!Array.isArray(data.findings)) throw new Error('response has no findings array')
   if (typeof data.summary !== 'string') throw new Error('response has no summary')
   if (!onlyKeys(data, TOP)) throw new Error(`response has keys outside the schema: ${Object.keys(data).join(', ')}`)
