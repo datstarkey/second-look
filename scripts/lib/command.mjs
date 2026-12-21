@@ -13,7 +13,8 @@ const ASSIGNMENT = /^[A-Za-z_]\w*=/
 const SEPARATORS = ';|&\n)'
 // Stands in for a command that is only a redirection, such as `> file`, which truncates a file.
 const REDIRECT = '>'
-// PowerShell's call operator, which runs the program a variable names. Kept so `& $x` differs from the expression `$x`.
+// PowerShell's call operator, which runs the program a variable or a `(...)` group names. Kept so `& $x` differs from the
+// expression `$x`.
 const CALL = '&'
 // Marks a PowerShell command that starts with a value, which is an expression and not a program: `'text'`, `$x.title`,
 // `[DateTime]::Now`, `-1`, or what follows a `(...)` group, such as `.commits[0].oid`. No shell word can hold a NUL.
@@ -160,7 +161,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
       nodes.push(...(ps ? inner.nodes : [{ scope: inner.nodes }]))
       afterGroup = true
       i = inner.end
-    } else if (ps && c === '&' && next !== '&' && !argv.length && !inWord) {
+    } else if (ps && c === '&' && next !== '&' && line[i - 1] !== '&' && !argv.length && !inWord) {
       argv.push(CALL)
     } else if (SEPARATORS.includes(c) || ('{}'.includes(c) && (ps || (!inWord && (c === '}' || /\s/.test(next ?? ' ')))))) {
       // Bash groups with a brace only when it is a word of its own, unlike those of `@{u}` and `{a,b}`.
@@ -198,7 +199,7 @@ const programName = word => word.replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat
 
 /** The command without its prefixes and wrappers, or null, and the directory `env -C` runs it in. */
 function normalize(argv) {
-  if ((argv[0] === REDIRECT && argv.length > 1) || (argv[0] === CALL && !argv[1]?.startsWith('$'))) argv = argv.slice(1)
+  if ((argv[0] === REDIRECT && argv.length > 1) || (argv[0] === CALL && argv.length > 1 && !argv[1].startsWith('$'))) argv = argv.slice(1)
   let i = 0
   let dir
   for (;;) {
@@ -397,7 +398,7 @@ export function detect(command, { cwd, ps }) {
       }
       const c = argv ? classify(argv, moved) : { kind: 'prep' }
       if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, expandHome(c.dir)) : dir
-      else if (c.kind === 'other' && !(text && onlyText(argv))) before ??= argv.slice(argv[0] === EXPRESSION ? 1 : 0).join(' ')
+      else if (c.kind === 'other' && !(text && onlyText(argv))) before ||= argv.slice(argv[0] === EXPRESSION ? 1 : 0).join(' ') || "''"
       else if (c.kind === 'publish') {
         const { kind, dir: at, ...rest } = c
         targets.push({ ...rest, cwd: at ? resolvePath(here, expandHome(at)) : here, before })
