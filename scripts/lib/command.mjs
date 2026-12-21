@@ -10,14 +10,15 @@ const TIMEOUT = { values: ['-k', '--kill-after', '-s', '--signal'], operands: 1 
 const WRAPPERS = { env: { values: ['-u', '--unset', '-C', '--chdir'], chdir: /^(?:-C|--chdir(?:=|$))(.*)$/s }, nice: { values: ['-n', '--adjustment'] }, timeout: TIMEOUT, gtimeout: TIMEOUT }
 const SHELLS = { bash: false, sh: false, zsh: false, dash: false, cmd: false, pwsh: true, powershell: true }
 const ASSIGNMENT = /^[A-Za-z_]\w*=/
-const SEPARATORS = ';|&\n(){}'
+const SEPARATORS = ';|&\n)'
 // Stands in for a command that is only a redirection, such as `> file`, which truncates a file.
 const REDIRECT = '>'
 
 /**
  * @returns {{ nodes: object[], end: number }} the commands from `start` to the unquoted `close`, or to the end of the
  * line. A node is a command `{ argv, subs }`, whose subs are the command substitutions in its arguments, or a
- * `{ scope }` list that runs in a shell of its own, so a `cd` inside does not outlive it.
+ * `{ scope }` list that runs in a shell of its own, so a `cd` inside does not outlive it. A sub is such a scope with
+ * `text`, as its output is captured, and its `raw` source.
  */
 function split(line, ps, start = 0, close = null) {
   const nodes = []
@@ -30,6 +31,7 @@ function split(line, ps, start = 0, close = null) {
   let quote = null
   let ansi = false
   let dropWord = false
+  let braces = 0
   const esc = ps ? '`' : '\\'
   const endWord = () => {
     if (inWord && !dropWord) argv.push(word)
@@ -48,10 +50,11 @@ function split(line, ps, start = 0, close = null) {
   // The word keeps the substitution's own text, so a computed argument can be told from a literal one.
   const substitute = (from, open, closer) => {
     const inner = split(line, ps, from + open, closer)
-    // `$((1 + 2))` runs nothing but the substitutions inside it.
-    const arithmetic = line.startsWith('$((', from) && inner.nodes.length === 1 && inner.nodes[0].scope
-    subs.push(...(arithmetic ? onlySubs(arithmetic) : [{ scope: inner.nodes, text: true }]))
-    word += line.slice(from, inner.end + 1)
+    const raw = line.slice(from, inner.end + 1)
+    // `$((1 + 2))` runs nothing but the substitutions inside it. `$((cmd) )` is a subshell.
+    const arithmetic = !ps && /^\$\(\(.*\)\)$/s.test(raw) && inner.nodes.length === 1 && inner.nodes[0].scope
+    subs.push(...(arithmetic ? onlySubs(arithmetic) : [{ scope: inner.nodes, text: true, raw }]))
+    word += raw
     inWord = true
     quoted = true
     return inner.end
@@ -72,6 +75,14 @@ function split(line, ps, start = 0, close = null) {
       else if (ansi && c === '\\') word += line[++i] ?? ''
       else if (quote === '"' && c === esc && (ps || '"\\$`'.includes(next))) word += line[++i] ?? ''
       else word += c
+    } else if (c === '$' && next === '{') {
+      word += '${'
+      inWord = true
+      braces++
+      i++
+    } else if (braces && c !== '"' && c !== "'" && c !== esc) {
+      word += c
+      if (c === '}') braces--
     } else if (c === close) {
       break
     } else if (ps && c === '@' && !inWord && /^["']\r?\n/.test(line.slice(i + 1, i + 4))) {
@@ -90,11 +101,6 @@ function split(line, ps, start = 0, close = null) {
       word += line[++i]
       inWord = true
       quoted = true
-    } else if (c === '$' && next === '{') {
-      const end = line.indexOf('}', i)
-      word += line.slice(i, end === -1 ? line.length : end + 1)
-      inWord = true
-      i = end === -1 ? line.length : end
     } else if (!ps && c === '<' && next === '<' && line[i + 2] !== '<') {
       const m = /^<<-?\s*\\?(['"]?)([\w.-]+)\1/.exec(line.slice(i))
       if (m) {
@@ -102,7 +108,7 @@ function split(line, ps, start = 0, close = null) {
         i += m[0].length - 1
       }
     } else if (c === '#' && !inWord) {
-      while (i + 1 < line.length && line[i + 1] !== '\n') i++
+      while (i + 1 < line.length && line[i + 1] !== '\n' && !(close === '`' && line[i + 1] === '`')) i++
     } else if (!ps && (c === '<' || c === '>') && next === '(') {
       i = substitute(i, 2, ')')
     } else if (c === '>' || c === '<' || (c === '&' && next === '>')) {
@@ -123,7 +129,8 @@ function split(line, ps, start = 0, close = null) {
       // PowerShell's parentheses only group: a `cd` inside them lasts.
       nodes.push(...(ps ? inner.nodes : [{ scope: inner.nodes }]))
       i = inner.end
-    } else if (SEPARATORS.includes(c)) {
+    } else if (SEPARATORS.includes(c) || ('{}'.includes(c) && (ps || (!inWord && (c === '}' || /\s/.test(next ?? ' ')))))) {
+      // Bash groups with a brace only when it is a word of its own, unlike those of `@{u}` and `{a,b}`.
       endCmd()
     } else if (/\s/.test(c)) {
       endWord()
@@ -155,7 +162,7 @@ const onlySubs = nodes => nodes.flatMap(n => (n.scope ? onlySubs(n.scope) : n.su
 
 const programName = word => word.replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
 
-/** The command without its prefixes and wrappers, and the directory `env -C` runs it in; argv is null when none is left. */
+/** The command without its prefixes and wrappers, or null, and the directory `env -C` runs it in. */
 function normalize(argv) {
   if (argv[0] === REDIRECT && argv.length > 1) argv = argv.slice(1)
   let i = 0
@@ -180,13 +187,16 @@ function commands(nodes, depth = 0) {
   return nodes.map(node => {
     if (node.scope) return { ...node, scope: commands(node.scope, depth) }
     const { argv, dir } = normalize(node.argv)
-    if (dir) return { scope: [{ argv: ['cd', dir], subs: [] }, ...commands([{ argv, subs: node.subs }], depth)] }
+    const subs = commands(node.subs, depth)
     if (argv && Object.hasOwn(SHELLS, argv[0]) && depth < 3) {
       const k = argv.findIndex((a, n) => n > 0 && /^(-[a-z]*c|-command|\/c)$/i.test(a))
-      // The script's text still holds its substitutions, so parsing it covers node.subs.
-      if (k > 0 && k + 1 < argv.length) return { scope: commands(split(argv.slice(k + 1).join(' '), SHELLS[argv[0]]).nodes, depth + 1) }
+      if (k > 0 && k + 1 < argv.length) {
+        // The outer shell already ran the substitutions it expanded into the script.
+        const script = node.subs.reduce((text, { raw }) => text.replace(raw, () => '${_}'), argv.slice(k + 1).join(' '))
+        return { subs, dir, scope: commands(split(script, SHELLS[argv[0]]).nodes, depth + 1) }
+      }
     }
-    return { argv, subs: commands(node.subs, depth) }
+    return { argv, dir, subs }
   })
 }
 
@@ -205,9 +215,9 @@ function gitParts(argv) {
 
 const PUSH_VALUE_OPTS = new Set(['--repo', '--receive-pack', '--exec', '--push-option', '-o'])
 
-// Usual ways to compute the current branch's name, which is the same as pushing HEAD.
+// Usual ways to compute the current branch's name, which is the same as pushing HEAD, in the directory they run in.
 const CURRENT_BRANCH = /^(refs\/heads\/)?(\$\(|`)git (branch --show-current|rev-parse --abbrev-ref HEAD|symbolic-ref --short HEAD)[)`]$/
-const literal = ref => ref?.replace(CURRENT_BRANCH, 'HEAD')
+const literal = (ref, moved) => (moved ? ref : ref?.replace(CURRENT_BRANCH, 'HEAD'))
 // Any other variable or substitution: the shell computes the name only when the command runs.
 const isComputed = ref => /[$`]/.test(ref ?? '')
 
@@ -218,7 +228,7 @@ const branchName = ref => ref.replace(/^\+/, '').replace(/^refs\/heads\//, '')
  * shell computes); `{ refs }` for several refspecs; else the pushed source ref and, when the refspec names one, the
  * remote branch it updates.
  */
-function parsePush(args) {
+function parsePush(args, moved) {
   const positional = []
   let tags = false
   let every = false
@@ -242,7 +252,7 @@ function parsePush(args) {
       i++
       continue
     }
-    const parts = specs[i].replace(/^\+/, '').split(':').map(literal)
+    const parts = specs[i].replace(/^\+/, '').split(':').map(part => literal(part, moved))
     const [src, dst] = parts
     if (!src || (dst ?? src).startsWith('refs/tags/')) continue // `:branch` deletes
     if (src.includes('*') || parts.some(isComputed) || (dst === 'HEAD' && src !== 'HEAD')) every = true
@@ -285,21 +295,22 @@ const HARMLESS = new Set(['$?', '$lastexitcode', 'true', 'false', 'test', '[', '
 // Inside a command substitution these only produce text, as in `--body "$(cat <<EOF ...)"`.
 const TEXT = new Set('cat echo printf date pwd basename dirname head tail grep rg jq sed awk tr cut sort uniq wc ls seq which uname whoami hostname'.split(' '))
 
-function classify(argv) {
+/** moved: the command runs in another directory than the substitutions in its arguments. */
+function classify(argv, moved) {
   const [name] = argv
   if (CD.has(name)) return { kind: 'cd', dir: argv.find((a, n) => n > 0 && !a.startsWith('-')) }
   if (HARMLESS.has(name)) return { kind: 'prep' }
   const pr = name === 'gh' && ghCreateArgs(argv)
   if (pr) {
     const base = optionValue(pr, '--base', 'B')
-    const head = literal(optionValue(pr, '--head', 'H'))
+    const head = literal(optionValue(pr, '--head', 'H'), moved)
     const target = { kind: 'publish', action: 'open a pull request', base: base && `origin/${base}`, head: head === 'HEAD' || head?.includes(':') ? undefined : head }
     return isComputed(base) || isComputed(head) ? { ...target, computed: true } : target
   }
   if (name !== 'git') return { kind: 'other' }
   const { dir, sub, args } = gitParts(argv)
   if (sub === 'push') {
-    const push = parsePush(args)
+    const push = parsePush(args, moved || dir)
     return push ? { kind: 'publish', action: 'push', dir, ...push } : { kind: 'prep' }
   }
   return PREP_GIT.has(sub) || readsOnly(sub, args) ? { kind: 'prep' } : { kind: 'other' }
@@ -315,19 +326,20 @@ export function detect(command, { cwd, ps }) {
   let before = null
   const targets = []
   const visit = (nodes, dir, text) => {
-    for (const { argv, subs, scope, ...node } of nodes) {
-      if (scope) {
-        visit(scope, dir, text || node.text)
-        continue
-      }
+    for (const { argv, subs = [], scope, dir: moved, text: captured } of nodes) {
       // A substitution runs before the command it is an argument of, even when that command is the publish.
       visit(subs, dir, text)
-      const c = argv ? classify(argv) : { kind: 'prep' }
+      const here = moved ? resolvePath(dir, expandHome(moved)) : dir
+      if (scope) {
+        visit(scope, here, text || captured)
+        continue
+      }
+      const c = argv ? classify(argv, moved) : { kind: 'prep' }
       if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, expandHome(c.dir)) : dir
       else if (c.kind === 'other' && !(text && TEXT.has(argv[0]))) before ??= argv.join(' ')
       else if (c.kind === 'publish') {
         const { kind, dir: at, ...rest } = c
-        targets.push({ ...rest, cwd: at ? resolvePath(dir, expandHome(at)) : dir, before })
+        targets.push({ ...rest, cwd: at ? resolvePath(here, expandHome(at)) : here, before })
       }
     }
   }

@@ -66,7 +66,7 @@ While a review runs, the gate keeps a progress file at `<plugin data>/status/<se
 
 Reviewers can read the repository. Codex runs in a read-only sandbox without network access. Claude runs `/code-review` with Claude Code's normal tools under your own permission settings: `git` commands, file reads and subagents are pre-approved, and MCP tools are denied. Your permission settings decide anything else it tries, so text in a reviewed diff could steer it into running commands those settings allow. Antigravity runs with rules that deny file writes, shell commands and MCP, but it can still use web search, which has no deny rule; Antigravity also saves each conversation, including the diff, under `~/.gemini/antigravity-cli/conversations`.
 
-It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: pushes of a branch before its pull request, push refspecs configured in `remote.<name>.push`, `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
+It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: pushes of a branch before its pull request, push refspecs configured in `remote.<name>.push`, a push whose computed branch name matches a reviewed branch that this clone no longer has under that name, locally or as a remote-tracking branch, `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
 
 ## Manual review
 

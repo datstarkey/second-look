@@ -29,6 +29,12 @@ const one = {
   'gh pr create --body-file <(cat a) --base dev': { ...PR, base: 'origin/dev' },
   'BODY="$(<body.md)" && gh pr create --body "$BODY"': PR,
   '[ "$(git branch --show-current)" = feat ] && git push': PUSH,
+  'URL="$((gh pr create --fill) )"': PR,
+  'URL=${URL:-$(gh pr create --fill)}': PR,
+  'gh pr create --title ${T:-a "b" ${U}} --base dev': { ...PR, base: 'origin/dev' },
+  'git fetch `# get latest` && gh pr create': PR,
+  'gh pr create --body "$(git log @{u}.. --oneline)"': PR,
+  '{ git status; gh pr create; }': PR,
   // Redirections
   'URL="`git remote get-url origin 2>/dev/null`" && gh pr create': PR,
   'git status > "$(date "+%F %T").log" && gh pr create': PR,
@@ -38,6 +44,8 @@ const one = {
   'env -u GITHUB_TOKEN A=1 gh pr create': PR,
   '/usr/bin/env gh pr create': PR,
   'env -C ../other gh pr create': { ...PR, cwd: '/other' },
+  'env -C ../other echo "$(gh pr create)"': PR,
+  "env -C ../other bash -c 'gh pr create'": { ...PR, cwd: '/other' },
   'env --chdir=../other A=1 gh pr create': { ...PR, cwd: '/other' },
   'timeout -k 5 60 gh pr create': PR,
   "bash -lc 'gh pr create --fill'": PR,
@@ -69,7 +77,7 @@ const one = {
 for (const [command, want] of Object.entries(one)) test(`detects ${JSON.stringify(command)}`, () => assert.deepEqual(targets(command), [want]))
 
 test('a name only the shell can compute may be any branch', () => {
-  for (const c of ['git push origin "$BRANCH"', 'git push origin ${BRANCH}', 'git push origin HEAD:$BRANCH', 'git push origin "x-$(git branch --show-current)"', 'git push --all'])
+  for (const c of ['git -C ../b push origin "$(git branch --show-current)"', 'env -C ../b git push origin "$(git branch --show-current)"', 'git push origin "$BRANCH"', 'git push origin ${BRANCH}', 'git push origin HEAD:$BRANCH', 'git push origin "x-$(git branch --show-current)"', 'git push --all'])
     assert.equal(targets(c)[0].every, true, c)
 })
 
@@ -80,6 +88,9 @@ test('an earlier step that can change what lands is reported', () => {
   assert.equal(before('gh pr create --title "$(git commit -am x && echo t)"'), 'git commit -am x')
   assert.equal(before('git push origin feat --push-option="$(git commit -am x)"'), 'git commit -am x')
   assert.equal(before('gh pr create --body "$(./body.sh)"'), 'body.sh')
+  assert.equal(before('gh pr create --title "$((git commit -am x) )"'), 'git commit -am x')
+  assert.equal(before('gh pr create --title ${T:-$(git commit -am x)}'), 'git commit -am x')
+  assert.equal(before("bash -c 'gh pr create' > \"$(git commit -am x)\""), 'git commit -am x')
   assert.equal(before('(git commit -am x) && gh pr create'), 'git commit -am x')
   assert.equal(before('> file && gh pr create'), '>')
 })
