@@ -28,7 +28,7 @@ export const findFiles = (root, names) => [
 /** Path inside the git dir; correct in linked worktrees, where .git is a file. */
 export const gitPath = (cwd, name) => resolvePath(cwd, git(cwd, ['rev-parse', '--git-path', name]).trim())
 
-const resolve = (cwd, ref) => {
+export const resolve = (cwd, ref) => {
   try {
     return git(cwd, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]).trim()
   } catch {
@@ -100,18 +100,18 @@ export const allBranches = cwd => [
 ]
 
 /**
- * The state gh shows for the pull request from this branch (OPEN, MERGED, CLOSED), null when it has none, and
+ * What gh shows for the pull request from this branch: { state, baseRefName, createdAt }, null when it has none, and
  * undefined when gh is missing or fails, so a caller can tell an unknown answer from a negative one.
  */
-export function prState(cwd, branch) {
+export function pullRequest(cwd, branch) {
   try {
-    const out = execFileSync('gh', ['pr', 'view', branch, '--json', 'state', '--jq', '.state'], {
+    const out = execFileSync('gh', ['pr', 'view', branch, '--json', 'state,baseRefName,createdAt'], {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 15_000,
     })
-    return out.trim() || null
+    return JSON.parse(out)
   } catch (e) {
     return /no (open )?pull requests? found/i.test(e.stderr ?? '') ? null : undefined
   }
@@ -134,10 +134,12 @@ export function resolveRange(cwd, { base, head = 'HEAD' }) {
   return { base: baseSha, head: headSha }
 }
 
-// `git diff --no-index` exits 1 when the files differ, which is the expected case here.
+// `git diff --no-index` exits 1 when the files differ, which is the expected case here. git lists a repository or
+// worktree nested in this one as a single `dir/`, which has no patch.
 function untrackedPatch(cwd) {
   const files = git(cwd, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)
-  return files
+  const diff = files
+    .filter(file => !file.endsWith('/'))
     .map(file => {
       try {
         return git(cwd, ['diff', '--no-index', ...FLAGS, '--', '/dev/null', file])
@@ -147,23 +149,25 @@ function untrackedPatch(cwd) {
       }
     })
     .join('')
+  return { diff, nested: files.filter(file => file.endsWith('/')) }
 }
 
 const treeOf = (cwd, sha) => (sha === EMPTY_TREE ? sha : git(cwd, ['rev-parse', `${sha}^{tree}`]).trim())
 
 /**
  * scope: staged | uncommitted | branch | commit
- * against: the ref a working-tree diff compares to (HEAD, or HEAD~1 for --amend)
- * @returns {{ diff: string, range?: { base: string, head: string } }}
+ * @returns {{ diff: string, range?: { base: string, head: string }, nested?: string[] }} nested: untracked
+ * repositories that are not in the diff.
  */
 export function captureDiff(cwd, target) {
-  const { scope, against = 'HEAD', untracked, commit } = target
+  const { scope, commit } = target
   switch (scope) {
     case 'staged':
-      return { diff: git(cwd, ['diff', '--cached', ...FLAGS, mustResolve(cwd, against, 'ref'), '--']) }
+      return { diff: git(cwd, ['diff', '--cached', ...FLAGS, mustResolve(cwd, 'HEAD', 'ref'), '--']) }
     case 'uncommitted': {
-      const tracked = git(cwd, ['diff', ...FLAGS, mustResolve(cwd, against, 'ref'), '--'])
-      return { diff: untracked ? tracked + untrackedPatch(cwd) : tracked }
+      const tracked = git(cwd, ['diff', ...FLAGS, mustResolve(cwd, 'HEAD', 'ref'), '--'])
+      const untracked = untrackedPatch(cwd)
+      return { diff: tracked + untracked.diff, nested: untracked.nested }
     }
     case 'branch': {
       const range = resolveRange(cwd, target)

@@ -152,6 +152,7 @@ test('PowerShell', () => {
   for (const step of ['& $script', '. ./body.ps1', "& (Join-Path $d 'gen.ps1') release", '."./body.ps1"', '.\\my` body.ps1', '% { git commit -am x }', '$x = git commit -am x', '$x += git commit -am x', '$x=git commit -am x', '($x).a = git commit -am x', '.git/hooks/x', '& git commit -am x', '$x.Add((git commit -am x))', "& 'git' commit -am x"])
     assert.ok(targets(`gh pr create --body "$(${step})"`, true)[0].before, step)
   assert.deepEqual(targets('& gh pr create', true), [PR])
+  assert.deepEqual(targets('& { gh pr create --body "$(& { git log })" }', true), [PR])
   assert.deepEqual(targets('C:\\Program` Files\\Git\\git.exe push', true), [PUSH])
   assert.deepEqual(targets('$b = @"\nUse `$( and `$(don\'t) \n"@\n gh pr create --body $b --base dev', true).map(t => t.base), ['origin/dev'])
   assert.deepEqual(targets('gh pr create --body @"\nUse `$(npm test) here\n"@ --base dev', true), [{ ...PR, base: 'origin/dev' }])

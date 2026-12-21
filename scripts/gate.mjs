@@ -2,13 +2,13 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { basename } from 'node:path'
 import { detect } from './lib/command.mjs'
-import { allBranches, branchRef, captureDiff, commitMessages, defaultBase, ghMergeBase, gitPath, mergeBase, onRemote, prState, rangeCommits, repoRoot, resolveRange, upstreamName } from './lib/diff.mjs'
-import { DiffTooLarge, buildPrompt } from './lib/prompt.mjs'
+import { allBranches, branchRef, captureDiff, commitMessages, defaultBase, ghMergeBase, gitPath, mergeBase, onRemote, pullRequest, rangeCommits, repoRoot, resolve, resolveRange, upstreamName } from './lib/diff.mjs'
+import { DiffTooLarge, buildPrompt, readConventions } from './lib/prompt.mjs'
 import { assessRisk } from './lib/risk.mjs'
-import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview } from './lib/review.mjs'
+import { VERSION, collect, formatFindings, isBlocking, models, resolveProviders, runReview, setting } from './lib/review.mjs'
 import { branches, cache, hash, patches, rounds, tracker } from './lib/state.mjs'
 
-const MIN_ROUNDS = Number(process.env.SECOND_LOOK_MIN_ROUNDS ?? 3)
+const MIN_ROUNDS = setting('MIN_ROUNDS', 3)
 const ADVISORY_LIMIT = 5
 // A reviewer out of usage or rate limited, which its CLI reported on exit.
 const limited = r => !r.ok && r.limited
@@ -17,6 +17,15 @@ const ALLOW_FILE = 'second-look-allow'
 // Branches a pull request puts under review: written only when the hook lets the command run, and pending until gh
 // shows the pull request open, since the user or gh can still stop it. A failed write is reported, never thrown.
 const registrations = []
+// A verdict stands even when the state behind it cannot be saved, so the failure is reported instead of thrown.
+let unsaved
+const save = write => {
+  try {
+    write()
+  } catch (e) {
+    unsaved = `could not save the review state: ${e.message}`
+  }
+}
 // Live status for the status module (hooks/status.tsx), set once a review starts.
 let progress
 
@@ -31,7 +40,7 @@ const register = () => {
 // status file stores it: never the bypass path, which the agent could read there.
 const emit = (obj, outcome = 'passed', shown = obj.systemMessage?.replace(/^second-look: /, '')) => {
   const decision = obj.hookSpecificOutput?.permissionDecision
-  const failure = decision !== 'deny' && register()
+  const failure = [decision !== 'deny' && register(), unsaved].filter(Boolean).join('; ')
   if (failure) {
     shown = `${shown ?? 'pass'} (${failure})`
     const context = [obj.hookSpecificOutput?.additionalContext, `second-look ${failure}. Tell the user.`].filter(Boolean).join('\n\n')
@@ -91,17 +100,20 @@ const settled = entry => entry?.status === 'asked' || (entry?.status === 'passed
 const tipKey = (commit, base) => hash(['tip', commit.fingerprint, base])
 // A pass at the round cap, a pass by the user's override, and a 0.6.2 hand-over are stored before the command runs,
 // so it may have failed or been refused. A push counts as approved once its tip reaches a remote, if it was not there
-// already, as it usually is before gh pr create. A pull request counts as approved once gh knows a pull request from
-// the branch. Only a cap pass, on the branch that reached the cap, is let through again unapproved; the others ask.
+// already, as it usually is before gh pr create. A pull request counts as approved once gh shows one created after the
+// record: an older one of the same branch says nothing about this command. Only a cap pass, on the branch that reached the cap, is let through again unapproved; the others ask.
 const askedEntry = (root, tip, action, findings, capped) => ({
   status: 'asked',
   findings,
   via: action,
+  at: Date.now(),
   approvable: action === 'push' && !onRemote(root, tip.sha),
   ...(capped && { capped }),
 })
-const approved = (root, entry, sha, ref) =>
-  entry.via === 'push' ? entry.approvable && onRemote(root, sha) : Boolean(ref && prState(root, ref.name))
+// Room for this clock and GitHub's to disagree.
+const CLOCK_SKEW_MS = 60_000
+const approved = (root, entry, sha, pr) =>
+  entry.via === 'push' ? entry.approvable && onRemote(root, sha) : Date.parse(pr()?.createdAt) > (entry.at ?? Infinity) - CLOCK_SKEW_MS
 
 /**
  * What a target publishes that still needs review, or null. A pull request covers its whole branch and puts the
@@ -111,14 +123,19 @@ const approved = (root, entry, sha, ref) =>
 function plan(target, afterPr) {
   const root = repoRoot(target.cwd)
   const push = target.action === 'push'
+  const pulls = new Map()
+  const pullRequestOf = ref => {
+    if (ref && !pulls.has(ref.name)) pulls.set(ref.name, pullRequest(root, ref.name))
+    return pulls.get(ref?.name)
+  }
   const savedFor = ref => {
     const saved = ref && branches.get(hash(ref.id))
     if (!saved?.pending) return saved
-    const state = prState(root, ref.name)
+    const pr = pullRequestOf(ref)
     // When gh cannot answer, the branch stays gated rather than slipping through unreviewed.
-    if (state === undefined) return { base: saved.base }
-    if (state !== 'OPEN') return null
-    branches.set(hash(ref.id), { base: saved.base })
+    if (pr === undefined) return { base: saved.base }
+    if (pr?.state !== 'OPEN') return null
+    save(() => branches.set(hash(ref.id), { base: saved.base }))
     return { base: saved.base }
   }
   // Any name the branch goes by: the source, its upstream, and for a push the `dst` of `src:dst`. Matching on any of
@@ -143,10 +160,16 @@ function plan(target, afterPr) {
   if (push && !saved && !afterPr) return null
   // An earlier step in the same command, such as a commit or a fetch, changes what lands or the range itself.
   if (target.before) return { target, stale: true }
+  // The open pull request's base now, which GitHub or `gh pr edit` can have changed, then the one it was created with.
+  // Both can be gone, as after a stacked pull request's base is merged and deleted: then the default branch.
+  const pushBase = () => {
+    const pr = saved && pullRequestOf(ref)
+    return [pr?.state === 'OPEN' && `origin/${pr.baseRefName}`, saved?.base].find(b => b && resolve(root, b))
+  }
   // As gh does: --base, then the branch's configured gh-merge-base, then the default branch.
   const head = found[0]
   const merged = !push && !target.base && head && ghMergeBase(root, head.name)
-  const base = push ? saved?.base : (target.base ?? (merged ? `origin/${merged}` : undefined))
+  const base = push ? pushBase() : (target.base ?? (merged ? `origin/${merged}` : undefined))
   // A pull request puts only its head branch under review, never an upstream such as main that other branches share,
   // and never its own base. Applied once the command is allowed to run.
   const baseName = base?.replace(/^origin\//, '') ?? defaultBase(root)
@@ -161,7 +184,7 @@ function plan(target, afterPr) {
   // An unapproved record is handled again when unchanged, by askedEntry's rule. With newer commits it is no baseline:
   // the whole branch is reviewed with its findings as the previous round, so a fix is checked and an unfixed finding
   // comes back.
-  const pending = baseline?.status === 'asked' && !approved(root, baseline, commits[newest].sha, ref)
+  const pending = baseline?.status === 'asked' && !approved(root, baseline, commits[newest].sha, () => pullRequestOf(ref))
   if (newest === 0) return pending ? { target, root, scope, tip: commits[0], updated, asked: baseline.findings, capped: baseline.capped } : null
   // Commits after a merge would bring the merged branch's changes into the diff, so the whole branch is reviewed.
   const incremental = push && newest > 0 && !pending && !commits.slice(0, newest).some(c => c.merge)
@@ -170,13 +193,14 @@ function plan(target, afterPr) {
   return { target, root, scope, range, tip: commits[0], diff, updated, previous: pending ? baseline.findings : undefined }
 }
 
-async function review(reviewers, args, root) {
-  const key = hash([VERSION, reviewers.map(r => r.name), models(), args])
+async function review(reviewers, args, root, scope) {
+  // The merge base and the conventions shape the result too: after a rebase the same diff can break on code it calls.
+  const key = hash([VERSION, reviewers.map(r => r.name), models(), scope, readConventions(root), args])
   let results = cache.get(key)
   if (results) for (const r of results) progress?.reviewer(r.provider, { state: 'cached', findings: r.findings.length, ended: Date.now() })
   else {
     results = await runReview({ providers: reviewers, prompt: buildPrompt(args), cwd: root, progress: progress?.reviewer })
-    if (results.every(r => r.ok)) cache.set(key, results)
+    if (results.every(r => r.ok)) save(() => cache.set(key, results))
   }
   return results
 }
@@ -233,13 +257,13 @@ async function main() {
   if (asked) {
     // Re-recorded for this action, so landing this push gives the next one a baseline.
     // The cap marker is kept, so asking here for another branch never takes away the branch's own cap pass.
-    patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked, capped))
+    save(() => patches.set(tipKey(tip, scope), askedEntry(root, tip, action, asked, capped)))
     return updated && capped === updated
       ? letThrough(asked, 'same change let through at the round cap before')
       : ask('same change you were asked about before', formatFindings(asked))
   }
   const settle = entry => {
-    if (tip) patches.set(tipKey(tip, scope), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings, entry.capped) : entry)
+    if (tip) save(() => patches.set(tipKey(tip, scope), entry.status === 'asked' ? askedEntry(root, tip, action, entry.findings, entry.capped) : entry))
   }
 
   const risk = assessRisk(diff)
@@ -265,7 +289,7 @@ async function main() {
     const allowFile = gitPath(root, ALLOW_FILE)
     if (existsSync(allowFile)) {
       rmSync(allowFile, { force: true })
-      rounds.clear(roundId)
+      save(() => rounds.clear(roundId))
       settle({ status: 'asked', findings: state.findings })
       return pass('allowed once by you despite findings', `The user allowed this ${action} despite these second-look findings. Mention them in your summary:\n${list}`)
     }
@@ -274,11 +298,11 @@ async function main() {
     // few, or lowers a mix's low, so the loop ends.
     const now = state.findings.length
     if (state.count > MIN_ROUNDS && now >= (state.low ?? Infinity)) {
-      rounds.clear(roundId)
+      save(() => rounds.clear(roundId))
       settle({ status: 'asked', findings: state.findings, capped: updated })
       return letThrough(state.findings, `${state.header}: round ${state.count} did not reduce the blocking findings (${state.low} to ${now}), passed anyway`)
     }
-    if (!unchanged) rounds.set(roundId, state)
+    if (!unchanged) save(() => rounds.set(roundId, state))
     const blocked = `${state.header}: blocked, round ${state.count}`
     return deny(
       `${blocked}. To override once, run \`touch ${allowFile}\` in your own terminal`,
@@ -302,7 +326,7 @@ async function main() {
   let results = []
   try {
     // The light tier is the first reviewer alone, with no fallback: if it fails, the change goes unreviewed.
-    results = await review(risk.tier === 'full' ? installed : installed.slice(0, 1), args, root)
+    results = await review(risk.tier === 'full' ? installed : installed.slice(0, 1), args, root, scope)
   } catch (e) {
     if (e instanceof DiffTooLarge) return ask(`too large to review`, `second-look could not review this ${action}: ${e.message}.`, 'unreviewed')
     throw e
@@ -313,29 +337,35 @@ async function main() {
   const failed = results.filter(r => !r.ok && !limited(r)).map(r => `${r.provider} failed: ${r.error}`)
   if (!done.length) return unreviewed(action, results.map(r => `${r.provider} failed: ${r.error}`).join(' | '))
 
-  // One reviewer is not enough to block: another must confirm. If none can, the claims become advice.
+  // One reviewer is not enough to block: another must confirm. If none can, the claims become advice, and so does a
+  // blocking finding that only the verifier reports.
   let unverified = []
   if (risk.tier === 'light' && findings.some(isBlocking)) {
-    unverified = findings.filter(isBlocking)
+    const claims = findings.filter(isBlocking)
+    const confirms = f => claims.some(c => c.title === f.title || (f.file && f.line && c.file === f.file && c.line === f.line))
+    unverified = claims
     findings = findings.filter(f => !isBlocking(f))
+    let verified = false
     for (const verifier of installed.slice(1)) {
       progress.reviewer(verifier.name, { verifying: true, state: 'running', started: Date.now() })
-      const [v] = await review([verifier], { ...args, verify: unverified }, root)
+      const [v] = await review([verifier], { ...args, verify: claims }, root, scope)
       if (v.ok) {
-        findings.push(...collect([v]))
+        const own = collect([v])
+        unverified = own.filter(f => isBlocking(f) && !confirms(f))
+        findings.push(...own.filter(f => !unverified.includes(f)))
         done.push(`${verifier.name} (verifying)`)
-        unverified = []
+        verified = true
         break
       }
       if (!limited(v)) failed.push(`${verifier.name} verification failed: ${v.error}`)
     }
-    if (unverified.length) failed.push('no second reviewer confirmed the blocking findings, so they are advice only')
+    if (!verified) failed.push('no second reviewer confirmed the blocking findings, so they are advice only')
   }
 
   const blocking = findings.filter(isBlocking)
   const note = failed.length ? `; ${failed.join(' | ')}` : ''
   if (!blocking.length) {
-    rounds.clear(roundId)
+    save(() => rounds.clear(roundId))
     // Unverified claims are stored too, so the change is not settled and gets verified when a reviewer can.
     settle({ status: 'passed', findings: [...unverified, ...findings] })
     const advisory = [...unverified, ...findings.filter(f => f.severity >= 1)].slice(0, ADVISORY_LIMIT)

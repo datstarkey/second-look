@@ -30,7 +30,7 @@ const store = dir => ({
 /** Completed review results, keyed by everything that shapes them. */
 export const cache = store('reviews')
 
-/** Blocked-round state per session and repository: { count, diffKey, findings }. */
+/** Blocked-round state per session, repository and branch: { count, diffKey, findings, lows, header }. */
 export const rounds = store('rounds')
 
 /**
