@@ -342,7 +342,9 @@ async function main() {
   let unverified = []
   if (risk.tier === 'light' && findings.some(isBlocking)) {
     const claims = findings.filter(isBlocking)
-    const confirms = f => claims.some(c => c.title === f.title || (f.file && f.line && c.file === f.file && c.line === f.line))
+    // What blocked the last round was confirmed then, so the verifier repeating it as unfixed is no new claim.
+    const known = [...claims, ...(args.previous ?? []).filter(isBlocking)]
+    const confirms = f => known.some(c => c.title === f.title || (f.file && f.line && c.file === f.file && c.line === f.line))
     unverified = claims
     findings = findings.filter(f => !isBlocking(f))
     let verified = false

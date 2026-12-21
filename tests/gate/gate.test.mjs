@@ -151,6 +151,9 @@ describe('gate', { concurrency: 4 }, () => {
     s.reviewer('agy', [finding({ title: 'claim', line: 9 })])
     s.commit('src/list.js', 'export const list = 2\n')
     assert.match((await s.gate('gh pr create')).reason, /claim/)
+    s.reviewer('claude', [finding({ title: 'another', line: 20 })])
+    s.commit('src/list.js', 'export const list = 3\n')
+    assert.match((await s.gate('gh pr create')).reason, /round 2.*claim/s)
   })
 
   test('the time limit stops what a reviewer started, and the gate still reports', async t => {
