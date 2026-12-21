@@ -18,11 +18,11 @@ const REDIRECT = '>'
  * @returns {{ nodes: object[], end: number }} the commands from `start` to the unquoted `close`, or to the end of the
  * line. A node is a command `{ argv, subs }`, whose subs are the command substitutions in its arguments, or a
  * `{ scope }` list that runs in a shell of its own, so a `cd` inside does not outlive it. A sub is such a scope with
- * `text`, as its output is captured, and its `raw` source.
+ * `text`, as its output is captured, and its `raw` source. heredocs are those opened but not read yet, which a
+ * subshell shares with the line around it. inDouble: `close` ends a `${...}` inside double quotes, where `'` is text.
  */
-function split(line, ps, start = 0, close = null) {
+function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = false } = {}) {
   const nodes = []
-  const heredocs = []
   let argv = []
   let subs = []
   let word = ''
@@ -31,7 +31,6 @@ function split(line, ps, start = 0, close = null) {
   let quote = null
   let ansi = false
   let dropWord = false
-  let braces = 0
   const esc = ps ? '`' : '\\'
   const endWord = () => {
     if (inWord && !dropWord) argv.push(word)
@@ -48,16 +47,30 @@ function split(line, ps, start = 0, close = null) {
     dropWord = false
   }
   // The word keeps the substitution's own text, so a computed argument can be told from a literal one.
-  const substitute = (from, open, closer) => {
-    const inner = split(line, ps, from + open, closer)
-    const raw = line.slice(from, inner.end + 1)
-    // `$((1 + 2))` runs nothing but the substitutions inside it. `$((cmd) )` is a subshell.
-    const arithmetic = !ps && /^\$\(\(.*\)\)$/s.test(raw) && inner.nodes.length === 1 && inner.nodes[0].scope
-    subs.push(...(arithmetic ? onlySubs(arithmetic) : [{ scope: inner.nodes, text: true, raw }]))
-    word += raw
+  const keep = (from, end, found) => {
+    subs.push(...found)
+    word += line.slice(from, end + 1)
     inWord = true
     quoted = true
-    return inner.end
+    return end
+  }
+  const substitute = from => {
+    const { nodes: scope, end } = split(line, ps, from + 2, { close: ')' })
+    const raw = line.slice(from, end + 1)
+    // `$((1 + 2))` runs nothing but the substitutions inside it. `$((cmd) )` is a subshell.
+    const arithmetic = !ps && /^\$\(\(.*\)\)$/s.test(raw) && scope.length === 1 && scope[0].scope
+    return keep(from, end, arithmetic ? onlySubs(arithmetic) : [{ scope, text: true, raw }])
+  }
+  const expand = from => {
+    const { nodes: parts, end } = split(line, ps, from + 2, { close: '}', inDouble: quote === '"' })
+    return keep(from, end, onlySubs(parts))
+  }
+  // As a shell does: up to the next unescaped backtick, then one level of escapes comes off before it is parsed.
+  const backticks = from => {
+    let end = from + 1
+    while (end < line.length && line[end] !== '`') end += line[end] === '\\' ? 2 : 1
+    const script = line.slice(from + 1, end).replace(quote ? /\\([\\`$"])/g : /\\([\\`$])/g, '$1')
+    return keep(from, end, [{ scope: split(script, ps).nodes, text: true, raw: line.slice(from, end + 1) }])
   }
 
   let i = start
@@ -67,31 +80,32 @@ function split(line, ps, start = 0, close = null) {
     if (c === esc && quote !== "'" && !(ps && quote) && /^\r?\n/.test(line.slice(i + 1, i + 3))) {
       i += next === '\r' ? 2 : 1
     } else if (quote !== "'" && c === '$' && next === '(') {
-      i = substitute(i, 2, ')')
-    } else if (quote !== "'" && c === '`' && !ps && close !== '`') {
-      i = substitute(i, 1, '`')
+      i = substitute(i)
+    } else if (quote !== "'" && c === '$' && next === '{') {
+      i = expand(i)
+    } else if (quote !== "'" && c === '`' && !ps) {
+      i = backticks(i)
     } else if (quote) {
       if (c === quote) quote = null
       else if (ansi && c === '\\') word += line[++i] ?? ''
       else if (quote === '"' && c === esc && (ps || '"\\$`'.includes(next))) word += line[++i] ?? ''
       else word += c
-    } else if (c === '$' && next === '{') {
-      word += '${'
-      inWord = true
-      braces++
-      i++
-    } else if (braces && c !== '"' && c !== "'" && c !== esc) {
-      word += c
-      if (c === '}') braces--
     } else if (c === close) {
       break
+    } else if (close === '}' && c !== '"' && (c !== "'" || inDouble) && c !== esc) {
+      word += c
     } else if (ps && c === '@' && !inWord && /^["']\r?\n/.test(line.slice(i + 1, i + 4))) {
-      // A PowerShell here-string: data up to a line that starts with its closing quote and `@`.
-      const end = line.indexOf(`\n${next}@`, i + 2)
-      word = line.slice(i + 2, end === -1 ? line.length : end).trim()
+      // A PowerShell here-string: text up to a line that starts with its closing quote and `@`. `$(...)` runs in a
+      // double-quoted one.
+      const found = line.indexOf(`\n${next}@`, i + 2)
+      const end = found === -1 ? line.length : found
       inWord = true
       quoted = true
-      i = end === -1 ? line.length : end + 2
+      for (i += line[i + 2] === '\r' ? 4 : 3; i < end; i++) {
+        if (next === '"' && line.startsWith('$(', i)) i = substitute(i)
+        else word += line[i]
+      }
+      i = Math.max(i, end + 2)
     } else if (c === '"' || c === "'") {
       quote = c
       ansi = !ps && c === "'" && line[i - 1] === '$'
@@ -108,9 +122,9 @@ function split(line, ps, start = 0, close = null) {
         i += m[0].length - 1
       }
     } else if (c === '#' && !inWord) {
-      while (i + 1 < line.length && line[i + 1] !== '\n' && !(close === '`' && line[i + 1] === '`')) i++
+      while (i + 1 < line.length && line[i + 1] !== '\n') i++
     } else if (!ps && (c === '<' || c === '>') && next === '(') {
-      i = substitute(i, 2, ')')
+      i = substitute(i)
     } else if (c === '>' || c === '<' || (c === '&' && next === '>')) {
       // A redirection is not an argument: drop an unquoted fd prefix such as the `2` of `2>&1`, and the target.
       if (!quoted && /^(\d+|\*)$/.test(word)) {
@@ -125,7 +139,7 @@ function split(line, ps, start = 0, close = null) {
       i = skipHeredocs(line, i, heredocs.splice(0), close)
     } else if (c === '(') {
       endCmd()
-      const inner = split(line, ps, i + 1, ')')
+      const inner = split(line, ps, i + 1, { close: ')', heredocs })
       // PowerShell's parentheses only group: a `cd` inside them lasts.
       nodes.push(...(ps ? inner.nodes : [{ scope: inner.nodes }]))
       i = inner.end
@@ -168,7 +182,7 @@ function normalize(argv) {
   let i = 0
   let dir
   for (;;) {
-    while (i < argv.length && (PREFIX_WORDS.has(argv[i]) || ASSIGNMENT.test(argv[i]))) i++
+    while (i < argv.length && ((PREFIX_WORDS.has(argv[i]) && !/^-[vV]$/.test(argv[i + 1])) || ASSIGNMENT.test(argv[i]))) i++
     if (i >= argv.length) return { argv: null }
     const name = programName(argv[i])
     if (!Object.hasOwn(WRAPPERS, name)) return { argv: [name, ...argv.slice(i + 1)], dir }
@@ -218,8 +232,8 @@ const PUSH_VALUE_OPTS = new Set(['--repo', '--receive-pack', '--exec', '--push-o
 // Usual ways to compute the current branch's name, which is the same as pushing HEAD, in the directory they run in.
 const CURRENT_BRANCH = /^(refs\/heads\/)?(\$\(|`)git (branch --show-current|rev-parse --abbrev-ref HEAD|symbolic-ref --short HEAD)[)`]$/
 const literal = (ref, moved) => (moved ? ref : ref?.replace(CURRENT_BRANCH, 'HEAD'))
-// Any other variable or substitution: the shell computes the name only when the command runs.
-const isComputed = ref => /[$`]/.test(ref ?? '')
+// Any other variable or substitution, or a brace expansion such as `{a,b}`, which only the shell turns into names.
+const isComputed = ref => /[$`]|\{[^{}]*(,|\.\.)[^{}]*\}/.test(ref ?? '')
 
 const branchName = ref => ref.replace(/^\+/, '').replace(/^refs\/heads\//, '')
 
@@ -287,13 +301,17 @@ const PREP_GIT = new Set(['add', 'status', 'diff', 'log', 'show', 'fetch', 'rev-
 // These write too, but not in the forms that read.
 const readsOnly = (sub, args) =>
   (sub === 'branch' && args[0] === '--show-current') ||
+  (sub === 'tag' && /^(-l|--(list|points-at|sort|contains|merged))/.test(args[0] ?? '')) ||
   (sub === 'config' && /^--get/.test(args[0] ?? '')) ||
   (sub === 'symbolic-ref' && args.filter(a => !a.startsWith('-')).length === 1 && !args.some(a => /^(-d|--delete)$/.test(a)))
 const CD = new Set(['cd', 'pushd', 'set-location', 'sl', 'chdir'])
-// Conditions such as PowerShell's `if ($?) { ... }`: they change no files.
-const HARMLESS = new Set(['$?', '$lastexitcode', 'true', 'false', 'test', '[', '[['])
+// Conditions such as PowerShell's `if ($?) { ... }` and `command -v gh`, and block ends: they change no files.
+const HARMLESS = new Set(['$?', '$lastexitcode', 'true', 'false', 'test', '[', '[[', 'command', 'fi', 'done', 'esac'])
 // Inside a command substitution these only produce text, as in `--body "$(cat <<EOF ...)"`.
 const TEXT = new Set('cat echo printf date pwd basename dirname head tail grep rg jq sed awk tr cut sort uniq wc ls seq which uname whoami hostname'.split(' '))
+const readsGitHub = ([name, noun, verb, ...args]) =>
+  name === 'gh' && (/^(view|list|status|token|diff|checks)$/.test(verb) || (noun === 'api' && ![verb, ...args].some(a => /^(-X|--method|-f|-F|--field|--raw-field|--input)/.test(a))))
+const onlyText = argv => TEXT.has(argv[0]) || readsGitHub(argv)
 
 /** moved: the command runs in another directory than the substitutions in its arguments. */
 function classify(argv, moved) {
@@ -336,7 +354,7 @@ export function detect(command, { cwd, ps }) {
       }
       const c = argv ? classify(argv, moved) : { kind: 'prep' }
       if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, expandHome(c.dir)) : dir
-      else if (c.kind === 'other' && !(text && TEXT.has(argv[0]))) before ??= argv.join(' ')
+      else if (c.kind === 'other' && !(text && onlyText(argv))) before ??= argv.join(' ')
       else if (c.kind === 'publish') {
         const { kind, dir: at, ...rest } = c
         targets.push({ ...rest, cwd: at ? resolvePath(here, expandHome(at)) : here, before })

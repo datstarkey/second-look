@@ -35,6 +35,12 @@ const one = {
   'git fetch `# get latest` && gh pr create': PR,
   'gh pr create --body "$(git log @{u}.. --oneline)"': PR,
   '{ git status; gh pr create; }': PR,
+  'if true; then git status; fi; gh pr create': PR,
+  "gh pr create --title \"${T:-\"it's\"}\" --base dev": { ...PR, base: 'origin/dev' },
+  "gh pr create --title \"${T:-it's}\" --title ${T/(/_} --base dev": { ...PR, base: 'origin/dev' },
+  "git fetch `# \\`it's fine\\` here` && gh pr create": PR,
+  'GH_TOKEN="$(gh auth token)" gh pr create --assignee "$(gh api user -q .login)"': PR,
+  '[ -n "$(command -v gh)" ] && command -v gh && command gh pr create': PR,
   // Redirections
   'URL="`git remote get-url origin 2>/dev/null`" && gh pr create': PR,
   'git status > "$(date "+%F %T").log" && gh pr create': PR,
@@ -77,7 +83,7 @@ const one = {
 for (const [command, want] of Object.entries(one)) test(`detects ${JSON.stringify(command)}`, () => assert.deepEqual(targets(command), [want]))
 
 test('a name only the shell can compute may be any branch', () => {
-  for (const c of ['git -C ../b push origin "$(git branch --show-current)"', 'env -C ../b git push origin "$(git branch --show-current)"', 'git push origin "$BRANCH"', 'git push origin ${BRANCH}', 'git push origin HEAD:$BRANCH', 'git push origin "x-$(git branch --show-current)"', 'git push --all'])
+  for (const c of ['git push origin {feat,other}', 'git push origin HEAD:refs/heads/feat{,-2}', 'git -C ../b push origin "$(git branch --show-current)"', 'env -C ../b git push origin "$(git branch --show-current)"', 'git push origin "$BRANCH"', 'git push origin ${BRANCH}', 'git push origin HEAD:$BRANCH', 'git push origin "x-$(git branch --show-current)"', 'git push --all'])
     assert.equal(targets(c)[0].every, true, c)
 })
 
@@ -91,6 +97,10 @@ test('an earlier step that can change what lands is reported', () => {
   assert.equal(before('gh pr create --title "$((git commit -am x) )"'), 'git commit -am x')
   assert.equal(before('gh pr create --title ${T:-$(git commit -am x)}'), 'git commit -am x')
   assert.equal(before("bash -c 'gh pr create' > \"$(git commit -am x)\""), 'git commit -am x')
+  assert.equal(before('gh pr create --title "${T:-"it\'s $(git commit -am x)"}"'), 'git commit -am x')
+  assert.equal(before('gh pr create --title "`echo \\`git commit -am x\\``"'), 'git commit -am x')
+  assert.equal(before('gh pr create --title "$(gh api -X POST x)"'), 'gh api -X POST x')
+  assert.equal(before("(cat <<EOF) > body.md\nIt can't fail\nEOF\ngh pr create --body-file body.md"), 'cat')
   assert.equal(before('(git commit -am x) && gh pr create'), 'git commit -am x')
   assert.equal(before('> file && gh pr create'), '>')
 })
@@ -116,5 +126,7 @@ test('PowerShell', () => {
   assert.deepEqual(targets('git fetch; `\r\ngh pr create --fill', true), [PR])
   assert.deepEqual(targets('git status; if ($?) { git push }', true), [PUSH])
   assert.deepEqual(targets('git log --since "$((Get-Date).AddDays(-1))"; gh pr create', true)[0].base, undefined)
+  assert.equal(targets('gh pr create --body @"\nit\'s "$(git commit -qam x)"\n"@ --base dev', true)[0].before, 'git commit -qam x')
+  assert.equal(targets('gh pr create --body @"\nit\'s\n"@ --base dev', true)[0].base, 'origin/dev')
   assert.equal(targets("git commit -m @'\ncan't\n'@; gh pr create", true)[0].before, "git commit -m can't")
 })
