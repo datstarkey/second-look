@@ -37,6 +37,12 @@ test('a push whose branch the shell computes is still gated', t => {
   assert.match(s.gate('git push origin "$BRANCH"').reason, /Name one branch/)
 })
 
+test('a computed push is refused after the reviewed branch was renamed locally', t => {
+  const s = reviewed(t)
+  s.git('branch', '-m', 'work')
+  assert.match(s.gate('git push origin HEAD:$BRANCH').reason, /Name one branch/)
+})
+
 test('a computed branch name is left alone while no branch is under review', t => {
   const s = sandbox(t)
   s.commit('src/auth.js', 'export const ok = 1\n')

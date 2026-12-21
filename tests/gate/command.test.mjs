@@ -25,9 +25,20 @@ const one = {
   'URL="$(gh pr create --fill)"': PR,
   'URL=`gh pr create --fill`': PR,
   'echo "$(gh pr create --fill)"': PR,
+  'gh pr create --title "v$((N + (1 * 2)))" --base dev': { ...PR, base: 'origin/dev' },
+  'gh pr create --body-file <(cat a) --base dev': { ...PR, base: 'origin/dev' },
+  'BODY="$(<body.md)" && gh pr create --body "$BODY"': PR,
+  '[ "$(git branch --show-current)" = feat ] && git push': PUSH,
+  // Redirections
+  'URL="`git remote get-url origin 2>/dev/null`" && gh pr create': PR,
+  'git status > "$(date "+%F %T").log" && gh pr create': PR,
+  'gh pr create --fill 2>&1 | tee log': PR,
+  'gh pr create --title x 2>/dev/null --base dev': { ...PR, base: 'origin/dev' },
   // Wrappers
   'env -u GITHUB_TOKEN A=1 gh pr create': PR,
   '/usr/bin/env gh pr create': PR,
+  'env -C ../other gh pr create': { ...PR, cwd: '/other' },
+  'env --chdir=../other A=1 gh pr create': { ...PR, cwd: '/other' },
   'timeout -k 5 60 gh pr create': PR,
   "bash -lc 'gh pr create --fill'": PR,
   'bash -c "URL=$(gh pr create --fill)"': PR,
@@ -52,11 +63,13 @@ const one = {
   'git push origin a:b': { ...PUSH, head: 'a', dest: 'b' },
   'git push -u origin "$(git branch --show-current)"': { ...PUSH, dest: undefined },
   'git push origin $(git rev-parse --abbrev-ref HEAD) --force': { ...PUSH, dest: undefined },
+  'git push origin "HEAD:refs/heads/$(git branch --show-current)"': { ...PUSH, dest: undefined },
+  'git push origin refs/tags/v1:refs/heads/feat': { ...PUSH, head: 'refs/tags/v1', dest: 'feat' },
 }
 for (const [command, want] of Object.entries(one)) test(`detects ${JSON.stringify(command)}`, () => assert.deepEqual(targets(command), [want]))
 
 test('a name only the shell can compute may be any branch', () => {
-  for (const c of ['git push origin "$BRANCH"', 'git push origin ${BRANCH}', 'git push origin HEAD:$BRANCH', 'git push --all'])
+  for (const c of ['git push origin "$BRANCH"', 'git push origin ${BRANCH}', 'git push origin HEAD:$BRANCH', 'git push origin "x-$(git branch --show-current)"', 'git push --all'])
     assert.equal(targets(c)[0].every, true, c)
 })
 
@@ -64,6 +77,9 @@ test('an earlier step that can change what lands is reported', () => {
   const before = c => targets(c)[0].before
   assert.match(before(`git commit -m ${heredoc('handle "can\'t open"')} && gh pr create`), /^git commit/)
   assert.match(before('OUT="$(git commit -am x)" && gh pr create'), /^git commit/)
+  assert.equal(before('gh pr create --title "$(git commit -am x && echo t)"'), 'git commit -am x')
+  assert.equal(before('git push origin feat --push-option="$(git commit -am x)"'), 'git commit -am x')
+  assert.equal(before('gh pr create --body "$(./body.sh)"'), 'body.sh')
   assert.equal(before('(git commit -am x) && gh pr create'), 'git commit -am x')
   assert.equal(before('> file && gh pr create'), '>')
 })
@@ -79,6 +95,7 @@ test('text that only mentions a gated command is ignored', () => {
     'git push --delete origin x',
     'git push origin :$BRANCH',
     'git push origin "refs/tags/v$VERSION"',
+    'git push origin HEAD:refs/tags/v1',
     'git push --tags',
   ])
     assert.equal(targets(c), null, c)
@@ -87,5 +104,6 @@ test('text that only mentions a gated command is ignored', () => {
 test('PowerShell', () => {
   assert.deepEqual(targets('git fetch; `\r\ngh pr create --fill', true), [PR])
   assert.deepEqual(targets('git status; if ($?) { git push }', true), [PUSH])
+  assert.deepEqual(targets('git log --since "$((Get-Date).AddDays(-1))"; gh pr create', true)[0].base, undefined)
   assert.equal(targets("git commit -m @'\ncan't\n'@; gh pr create", true)[0].before, "git commit -m can't")
 })

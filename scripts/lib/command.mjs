@@ -7,7 +7,7 @@ import { resolve as resolvePath } from 'node:path'
 const PREFIX_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', '!', 'exec', 'nohup', 'command', 'builtin'])
 // Commands that run the rest of their arguments: their flags that take a value, and the operands before the command.
 const TIMEOUT = { values: ['-k', '--kill-after', '-s', '--signal'], operands: 1 }
-const WRAPPERS = { env: { values: ['-u', '--unset', '-C', '--chdir'] }, nice: { values: ['-n', '--adjustment'] }, timeout: TIMEOUT, gtimeout: TIMEOUT }
+const WRAPPERS = { env: { values: ['-u', '--unset', '-C', '--chdir'], chdir: /^(?:-C|--chdir(?:=|$))(.*)$/s }, nice: { values: ['-n', '--adjustment'] }, timeout: TIMEOUT, gtimeout: TIMEOUT }
 const SHELLS = { bash: false, sh: false, zsh: false, dash: false, cmd: false, pwsh: true, powershell: true }
 const ASSIGNMENT = /^[A-Za-z_]\w*=/
 const SEPARATORS = ';|&\n(){}'
@@ -29,9 +29,11 @@ function split(line, ps, start = 0, close = null) {
   let quoted = false
   let quote = null
   let ansi = false
+  let dropWord = false
   const esc = ps ? '`' : '\\'
   const endWord = () => {
-    if (inWord) argv.push(word)
+    if (inWord && !dropWord) argv.push(word)
+    dropWord &&= !inWord
     word = ''
     inWord = false
     quoted = false
@@ -41,11 +43,14 @@ function split(line, ps, start = 0, close = null) {
     if (argv.length || subs.length) nodes.push({ argv, subs })
     argv = []
     subs = []
+    dropWord = false
   }
   // The word keeps the substitution's own text, so a computed argument can be told from a literal one.
   const substitute = (from, open, closer) => {
     const inner = split(line, ps, from + open, closer)
-    subs.push({ scope: inner.nodes, text: true })
+    // `$((1 + 2))` runs nothing but the substitutions inside it.
+    const arithmetic = line.startsWith('$((', from) && inner.nodes.length === 1 && inner.nodes[0].scope
+    subs.push(...(arithmetic ? onlySubs(arithmetic) : [{ scope: inner.nodes, text: true }]))
     word += line.slice(from, inner.end + 1)
     inWord = true
     quoted = true
@@ -98,21 +103,25 @@ function split(line, ps, start = 0, close = null) {
       }
     } else if (c === '#' && !inWord) {
       while (i + 1 < line.length && line[i + 1] !== '\n') i++
+    } else if (!ps && (c === '<' || c === '>') && next === '(') {
+      i = substitute(i, 2, ')')
     } else if (c === '>' || c === '<' || (c === '&' && next === '>')) {
       // A redirection is not an argument: drop an unquoted fd prefix such as the `2` of `2>&1`, and the target.
       if (!quoted && /^(\d+|\*)$/.test(word)) {
         word = ''
         inWord = false
       } else endWord()
-      if (!argv.length) argv.push(REDIRECT)
-      i = skipRedirect(line, i)
+      if (!argv.length && c !== '<') argv.push(REDIRECT)
+      while ('<>&|'.includes(line[i + 1] || ' ')) i++
+      dropWord = true
     } else if (c === '\n' && heredocs.length) {
       endCmd()
       i = skipHeredocs(line, i, heredocs.splice(0), close)
-    } else if (c === '(' && !ps) {
+    } else if (c === '(') {
       endCmd()
       const inner = split(line, ps, i + 1, ')')
-      nodes.push({ scope: inner.nodes })
+      // PowerShell's parentheses only group: a `cd` inside them lasts.
+      nodes.push(...(ps ? inner.nodes : [{ scope: inner.nodes }]))
       i = inner.end
     } else if (SEPARATORS.includes(c)) {
       endCmd()
@@ -142,38 +151,27 @@ function skipHeredocs(line, i, delims, close) {
   return i
 }
 
-/** Index of the last character of a redirection and its target: `> out.log`, `2>&1`, `&>> log`, `< in`. */
-function skipRedirect(line, i) {
-  let j = i
-  while ('<>&|'.includes(line[j + 1] || ' ')) j++
-  if (line[j] === '&' && /[\d-]/.test(line[j + 1] || ' ')) {
-    while (/[\d-]/.test(line[j + 1] || ' ')) j++
-    return j
-  }
-  while (line[j + 1] === ' ' || line[j + 1] === '\t') j++
-  let quote = null
-  for (; j + 1 < line.length; j++) {
-    const d = line[j + 1]
-    if (quote) quote = d === quote ? null : quote
-    else if (d === '"' || d === "'") quote = d
-    else if (/\s/.test(d) || SEPARATORS.includes(d)) break
-  }
-  return j
-}
+const onlySubs = nodes => nodes.flatMap(n => (n.scope ? onlySubs(n.scope) : n.subs))
 
 const programName = word => word.replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
 
+/** The command without its prefixes and wrappers, and the directory `env -C` runs it in; argv is null when none is left. */
 function normalize(argv) {
   if (argv[0] === REDIRECT && argv.length > 1) argv = argv.slice(1)
   let i = 0
+  let dir
   for (;;) {
     while (i < argv.length && (PREFIX_WORDS.has(argv[i]) || ASSIGNMENT.test(argv[i]))) i++
-    if (i >= argv.length) return null
+    if (i >= argv.length) return { argv: null }
     const name = programName(argv[i])
-    if (!Object.hasOwn(WRAPPERS, name)) return [name, ...argv.slice(i + 1)]
-    const { values, operands = 0 } = WRAPPERS[name]
+    if (!Object.hasOwn(WRAPPERS, name)) return { argv: [name, ...argv.slice(i + 1)], dir }
+    const { values, chdir, operands = 0 } = WRAPPERS[name]
     i++
-    while (argv[i]?.startsWith('-')) i += values.includes(argv[i]) ? 2 : 1
+    while (argv[i]?.startsWith('-')) {
+      const at = chdir?.exec(argv[i])
+      if (at) dir = at[1] || argv[i + 1]
+      i += values.includes(argv[i]) ? 2 : 1
+    }
     i += operands
   }
 }
@@ -181,7 +179,8 @@ function normalize(argv) {
 function commands(nodes, depth = 0) {
   return nodes.map(node => {
     if (node.scope) return { ...node, scope: commands(node.scope, depth) }
-    const argv = normalize(node.argv)
+    const { argv, dir } = normalize(node.argv)
+    if (dir) return { scope: [{ argv: ['cd', dir], subs: [] }, ...commands([{ argv, subs: node.subs }], depth)] }
     if (argv && Object.hasOwn(SHELLS, argv[0]) && depth < 3) {
       const k = argv.findIndex((a, n) => n > 0 && /^(-[a-z]*c|-command|\/c)$/i.test(a))
       // The script's text still holds its substitutions, so parsing it covers node.subs.
@@ -207,7 +206,7 @@ function gitParts(argv) {
 const PUSH_VALUE_OPTS = new Set(['--repo', '--receive-pack', '--exec', '--push-option', '-o'])
 
 // Usual ways to compute the current branch's name, which is the same as pushing HEAD.
-const CURRENT_BRANCH = /(\$\(|`)git (branch --show-current|rev-parse --abbrev-ref HEAD|symbolic-ref --short HEAD)[)`]/g
+const CURRENT_BRANCH = /^(refs\/heads\/)?(\$\(|`)git (branch --show-current|rev-parse --abbrev-ref HEAD|symbolic-ref --short HEAD)[)`]$/
 const literal = ref => ref?.replace(CURRENT_BRANCH, 'HEAD')
 // Any other variable or substitution: the shell computes the name only when the command runs.
 const isComputed = ref => /[$`]/.test(ref ?? '')
@@ -243,11 +242,11 @@ function parsePush(args) {
       i++
       continue
     }
-    const spec = literal(specs[i].replace(/^\+/, ''))
-    if (spec.startsWith(':') || spec.startsWith('refs/tags/')) continue // `:branch` deletes
-    const [src, dst] = spec.split(':')
-    if (src.includes('*') || isComputed(spec) || (dst === 'HEAD' && src !== 'HEAD')) every = true
-    else if (src) refs.push({ src, dst: dst && dst !== 'HEAD' ? branchName(dst) : undefined })
+    const parts = specs[i].replace(/^\+/, '').split(':').map(literal)
+    const [src, dst] = parts
+    if (!src || (dst ?? src).startsWith('refs/tags/')) continue // `:branch` deletes
+    if (src.includes('*') || parts.some(isComputed) || (dst === 'HEAD' && src !== 'HEAD')) every = true
+    else refs.push({ src, dst: dst && dst !== 'HEAD' ? branchName(dst) : undefined })
   }
   if (every) return { every }
   // `git push --tags` with no refspec pushes only tags.
@@ -274,12 +273,17 @@ function ghCreateArgs(argv) {
   return argv[pr] === 'pr' && /^(create|new)$/.test(argv[sub]) ? argv.slice(sub + 1) : null
 }
 
-const PREP_GIT = new Set(['add', 'status', 'diff', 'log', 'show', 'fetch', 'rev-parse', 'ls-files', 'remote'])
+const PREP_GIT = new Set(['add', 'status', 'diff', 'log', 'show', 'fetch', 'rev-parse', 'ls-files', 'remote', 'describe', 'merge-base', 'rev-list', 'ls-remote'])
+// These write too, but not in the forms that read.
+const readsOnly = (sub, args) =>
+  (sub === 'branch' && args[0] === '--show-current') ||
+  (sub === 'config' && /^--get/.test(args[0] ?? '')) ||
+  (sub === 'symbolic-ref' && args.filter(a => !a.startsWith('-')).length === 1 && !args.some(a => /^(-d|--delete)$/.test(a)))
 const CD = new Set(['cd', 'pushd', 'set-location', 'sl', 'chdir'])
 // Conditions such as PowerShell's `if ($?) { ... }`: they change no files.
 const HARMLESS = new Set(['$?', '$lastexitcode', 'true', 'false', 'test', '[', '[['])
-// Inside a command substitution these only produce text, as in `BODY="$(cat <<EOF ...)"`.
-const TEXT = new Set(['cat', 'echo', 'printf', 'date', 'pwd', 'basename', 'dirname', 'head', 'tail', 'grep', 'jq'])
+// Inside a command substitution these only produce text, as in `--body "$(cat <<EOF ...)"`.
+const TEXT = new Set('cat echo printf date pwd basename dirname head tail grep rg jq sed awk tr cut sort uniq wc ls seq which uname whoami hostname'.split(' '))
 
 function classify(argv) {
   const [name] = argv
@@ -298,7 +302,7 @@ function classify(argv) {
     const push = parsePush(args)
     return push ? { kind: 'publish', action: 'push', dir, ...push } : { kind: 'prep' }
   }
-  return PREP_GIT.has(sub) ? { kind: 'prep' } : { kind: 'other' }
+  return PREP_GIT.has(sub) || readsOnly(sub, args) ? { kind: 'prep' } : { kind: 'other' }
 }
 
 const expandHome = path => path.replace(/^(~|\$HOME|\$\{HOME\})(?=$|[\\/])/, () => homedir())
@@ -316,14 +320,12 @@ export function detect(command, { cwd, ps }) {
         visit(scope, dir, text || node.text)
         continue
       }
-      const c = argv ? classify(argv) : { kind: 'prep' }
-      const earlier = before
+      // A substitution runs before the command it is an argument of, even when that command is the publish.
       visit(subs, dir, text)
+      const c = argv ? classify(argv) : { kind: 'prep' }
       if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, expandHome(c.dir)) : dir
       else if (c.kind === 'other' && !(text && TEXT.has(argv[0]))) before ??= argv.join(' ')
       else if (c.kind === 'publish') {
-        // What a publish computes for its own arguments is not an earlier step.
-        before = earlier
         const { kind, dir: at, ...rest } = c
         targets.push({ ...rest, cwd: at ? resolvePath(dir, expandHome(at)) : dir, before })
       }
