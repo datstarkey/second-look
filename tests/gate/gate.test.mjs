@@ -37,7 +37,7 @@ describe('gate', { concurrency: 4 }, () => {
     s.reviewer('agy', [])
     s.commit('src/auth.js', 'export const ok = 1\n')
     assert.equal((await s.gate('gh pr create', { SECOND_LOOK_BLOCK_AT: '2' })).decision, 'deny')
-    const { decision, context } = await s.gate('gh pr create', { CLAUDE_PLUGIN_DATA: `${s.dir}/other` })
+    const { decision, context } = await s.gate('gh pr create')
     assert.equal(decision, undefined)
     assert.match(context, /non-blocking findings.*important one/s)
   })

@@ -294,8 +294,10 @@ async function main() {
   progress = tracker(input.session_id)
   progress.set({ action, tier: risk.tier, reasons: risk.reasons, repo: basename(root) })
 
-  // An unchanged retry gets the same verdict without a new review or a new round.
-  if (round?.diffKey === diffKey) return block(round, true)
+  // An unchanged retry gets the same verdict without a new review or a new round, while SECOND_LOOK_BLOCK_AT still
+  // blocks any of its findings.
+  const open = round?.diffKey === diffKey ? round.findings.filter(isBlocking) : []
+  if (open.length) return block({ ...round, findings: open }, true)
 
   let results = []
   try {

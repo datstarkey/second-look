@@ -32,16 +32,18 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
   let word = ''
   let inWord = false
   let quoted = false
+  let isString = false
   let quote = null
   let ansi = false
   let dropWord = false
   const esc = ps ? '`' : '\\'
   const endWord = () => {
-    if (inWord && !dropWord) argv.push(...(ps && quoted && !argv.length ? [STRING, word] : [word]))
+    if (inWord && !dropWord) argv.push(...(ps && isString && !argv.length ? [STRING, word] : [word]))
     dropWord &&= !inWord
     word = ''
     inWord = false
     quoted = false
+    isString = false
   }
   const endCmd = () => {
     endWord()
@@ -104,6 +106,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
       // double-quoted one.
       const found = line.indexOf(`\n${next}@`, i + 2)
       const end = found === -1 ? line.length : found
+      isString = true
       inWord = true
       quoted = true
       for (i += line[i + 2] === '\r' ? 4 : 3; i < end; i++) {
@@ -114,6 +117,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
       i = Math.max(i, end + 2)
     } else if (c === '"' || c === "'") {
       quote = c
+      isString ||= !inWord
       ansi = !ps && c === "'" && line[i - 1] === '$'
       inWord = true
       quoted = true
@@ -336,11 +340,11 @@ const HARMLESS = new Set(['$?', '$lastexitcode', 'true', 'false', 'test', '[', '
 const TEXT = new Set(
   ('cat echo printf date pwd basename dirname head tail grep rg jq sed awk tr cut sort uniq wc ls seq which uname whoami hostname ' +
     'get-content gc get-date get-location get-childitem join-path out-string write-output select-object select-string ' +
-    'convertfrom-json convertto-json where-object foreach-object sort-object measure-object').split(' '),
+    'convertfrom-json convertto-json where-object foreach-object sort-object measure-object split-path % ? where foreach select sort measure').split(' '),
 )
 // PowerShell's `$env:TITLE`, `$x.title`, `'text'`, `-1`, `[DateTime]::Now`, or the `.version` after a `(...)` group; not
 // `$x = ...`.
-const isExpression = ([name, next = '']) => /^['.$@[\d-][^=]*$/.test(name) && !/^[-+*/%?]*=/.test(next)
+const isExpression = ([name, next = '']) => name === STRING || (/^([$@[\d-]|\.\w)[^=]*$/.test(name) && !/^[-+*/%?]*=/.test(next))
 const readsGitHub = ([name, noun, verb, ...args]) =>
   name === 'gh' && (/^(view|list|status|token|diff|checks)$/.test(verb) || (noun === 'api' && ![verb, ...args].some(a => /^(-X|--method|-f|-F|--field|--raw-field|--input)/.test(a))))
 const onlyText = (argv, ps) => TEXT.has(argv[0]) || readsGitHub(argv) || (ps && isExpression(argv))
