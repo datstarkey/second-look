@@ -15,8 +15,10 @@ const SEPARATORS = ';|&\n)'
 const REDIRECT = '>'
 // PowerShell's call operator, which runs the program a variable names. Kept so `& $x` differs from the expression `$x`.
 const CALL = '&'
-// Precedes a quoted word where PowerShell expects a command: a string, not a program, unless CALL comes first.
-const STRING = "'"
+// Marks a PowerShell command that starts with a value, which is an expression and not a program: `'text'`, `$x.title`,
+// `[DateTime]::Now`, `-1`, or what follows a `(...)` group, such as `.version` or `+ 1`.
+const EXPRESSION = "'"
+const VALUE = /^([$[@\d-]|\.\w+$|[+*/,]$)/
 
 /**
  * @returns {{ nodes: object[], end: number }} the commands from `start` to the unquoted `close`, or to the end of the
@@ -33,17 +35,19 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
   let inWord = false
   let quoted = false
   let isString = false
+  let assigns = false
   let quote = null
   let ansi = false
   let dropWord = false
   const esc = ps ? '`' : '\\'
   const endWord = () => {
-    if (inWord && !dropWord) argv.push(...(ps && isString && !argv.length ? [STRING, word] : [word]))
+    if (inWord && !dropWord) argv.push(...(ps && !argv.length && (isString || (VALUE.test(word) && !assigns)) ? [EXPRESSION, word] : [word]))
     dropWord &&= !inWord
     word = ''
     inWord = false
     quoted = false
     isString = false
+    assigns = false
   }
   const endCmd = () => {
     endWord()
@@ -163,6 +167,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
     } else {
       word += c
       inWord = true
+      assigns ||= c === '='
     }
   }
   endCmd()
@@ -342,18 +347,16 @@ const TEXT = new Set(
     'get-content gc get-date get-location get-childitem join-path out-string write-output select-object select-string ' +
     'convertfrom-json convertto-json where-object foreach-object sort-object measure-object split-path % ? where foreach select sort measure').split(' '),
 )
-// PowerShell's `$env:TITLE`, `$x.title`, `'text'`, `-1`, `[DateTime]::Now`, or the `.version` after a `(...)` group; not
-// `$x = ...`.
-const isExpression = ([name, next = '']) => name === STRING || (/^([$@[\d-]|\.\w)[^=]*$/.test(name) && !/^[-+*/%?]*=/.test(next))
+const isAssignment = ([, , operator = '']) => /^[-+*/%?]*=/.test(operator)
 const readsGitHub = ([name, noun, verb, ...args]) =>
   name === 'gh' && (/^(view|list|status|token|diff|checks)$/.test(verb) || (noun === 'api' && ![verb, ...args].some(a => /^(-X|--method|-f|-F|--field|--raw-field|--input)/.test(a))))
-const onlyText = (argv, ps) => TEXT.has(argv[0]) || readsGitHub(argv) || (ps && isExpression(argv))
+const onlyText = argv => TEXT.has(argv[0]) || readsGitHub(argv) || (argv[0] === EXPRESSION && !isAssignment(argv))
 
 /** moved: the command runs in another directory than the substitutions in its arguments. */
 function classify(argv, moved) {
   const [name] = argv
   if (CD.has(name)) return { kind: 'cd', dir: argv.find((a, n) => n > 0 && !a.startsWith('-')) }
-  if (HARMLESS.has(name)) return { kind: 'prep' }
+  if (HARMLESS.has(name === EXPRESSION ? argv[1].toLowerCase() : name)) return { kind: 'prep' }
   const pr = name === 'gh' && ghCreateArgs(argv)
   if (pr) {
     const { B: base, H: branch, help } = ghOptions(pr)
@@ -391,7 +394,7 @@ export function detect(command, { cwd, ps }) {
       }
       const c = argv ? classify(argv, moved) : { kind: 'prep' }
       if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, expandHome(c.dir)) : dir
-      else if (c.kind === 'other' && !(text && onlyText(argv, ps))) before ??= argv.join(' ')
+      else if (c.kind === 'other' && !(text && onlyText(argv))) before ??= argv.slice(argv[0] === EXPRESSION ? 1 : 0).join(' ')
       else if (c.kind === 'publish') {
         const { kind, dir: at, ...rest } = c
         targets.push({ ...rest, cwd: at ? resolvePath(here, expandHome(at)) : here, before })
