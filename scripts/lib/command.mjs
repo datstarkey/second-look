@@ -15,6 +15,8 @@ const SEPARATORS = ';|&\n)'
 const REDIRECT = '>'
 // PowerShell's call operator, which runs the program a variable names. Kept so `& $x` differs from the expression `$x`.
 const CALL = '&'
+// Precedes a quoted word where PowerShell expects a command: a string, not a program, unless CALL comes first.
+const STRING = "'"
 
 /**
  * @returns {{ nodes: object[], end: number }} the commands from `start` to the unquoted `close`, or to the end of the
@@ -35,7 +37,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
   let dropWord = false
   const esc = ps ? '`' : '\\'
   const endWord = () => {
-    if (inWord && !dropWord) argv.push(word)
+    if (inWord && !dropWord) argv.push(...(ps && quoted && !argv.length ? [STRING, word] : [word]))
     dropWord &&= !inWord
     word = ''
     inWord = false
@@ -336,8 +338,9 @@ const TEXT = new Set(
     'get-content gc get-date get-location get-childitem join-path out-string write-output select-object select-string ' +
     'convertfrom-json convertto-json where-object foreach-object sort-object measure-object').split(' '),
 )
-// PowerShell's `$env:TITLE`, `$x.title`, or the `.version` after a `(...)` group; not `$x = ...`.
-const isExpression = ([name, next = '']) => /^[.$][^=]*$/.test(name) && !/^[-+*/%?]*=/.test(next)
+// PowerShell's `$env:TITLE`, `$x.title`, `'text'`, `-1`, `[DateTime]::Now`, or the `.version` after a `(...)` group; not
+// `$x = ...`.
+const isExpression = ([name, next = '']) => /^['.$@[\d-][^=]*$/.test(name) && !/^[-+*/%?]*=/.test(next)
 const readsGitHub = ([name, noun, verb, ...args]) =>
   name === 'gh' && (/^(view|list|status|token|diff|checks)$/.test(verb) || (noun === 'api' && ![verb, ...args].some(a => /^(-X|--method|-f|-F|--field|--raw-field|--input)/.test(a))))
 const onlyText = (argv, ps) => TEXT.has(argv[0]) || readsGitHub(argv) || (ps && isExpression(argv))

@@ -1,6 +1,7 @@
 // A throwaway repository with a bare remote, and stub `claude`, `agy` and `gh` programs, to run the real hook against.
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { text } from 'node:stream/consumers'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -77,10 +78,10 @@ export function sandbox(t) {
     pr: value => (value ? writeFileSync(at('pr.json'), JSON.stringify(value)) : rmSync(at('pr.json'), { force: true })),
     prompts: name => (existsSync(at(`${name}.log`)) ? readFileSync(at(`${name}.log`), 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []),
     /** Runs the hook on a command: { decision, reason, message, context }. */
-    gate: (command, extra = {}) => {
-      const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: repo, session_id: 's' })
-      const r = spawnSync(process.execPath, [GATE], { input, env: { ...env, ...extra }, encoding: 'utf8' })
-      const out = JSON.parse(r.stdout || '{}')
+    gate: async (command, extra = {}) => {
+      const child = spawn(process.execPath, [GATE], { env: { ...env, ...extra }, stdio: ['pipe', 'pipe', 'inherit'] })
+      child.stdin.end(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: repo, session_id: 's' }))
+      const out = JSON.parse((await text(child.stdout)) || '{}')
       const h = out.hookSpecificOutput ?? {}
       return { decision: h.permissionDecision, reason: h.permissionDecisionReason, message: out.systemMessage, context: h.additionalContext }
     },

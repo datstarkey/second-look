@@ -1,6 +1,6 @@
 # second-look
 
-Adversarial code review for Claude Code. Before Claude opens a pull request with `gh pr create`, other models review the branch and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings. Once a branch has been reviewed, each later `git push` to it is reviewed too, for the commits it adds. Commits, and pushes of a branch that has not been through a pull request review, are never gated.
+Adversarial code review for Claude Code. Before Claude opens a pull request with `gh pr create`, other models review the branch and look for defects. Critical findings stop the command and go back to Claude to fix; lesser ones are passed along as advice. The fix is then reviewed against those findings. Once a branch has been reviewed, each later `git push` to it is reviewed too, for the commits it adds. Commits, and pushes of a branch that has not been through a pull request review, are never gated.
 
 Reviewers: **Claude** (Claude Code's `/code-review` at high effort, headless on Opus in safe mode, so your own CLAUDE.md, plugins and hooks stay out of it), **Antigravity** (Google's `agy` CLI on Gemini 4 Neon at medium, told to work without subagents) and **Codex** (`codex exec` at medium reasoning effort, read-only sandbox). Missing CLIs are skipped.
 
@@ -48,11 +48,9 @@ Requires Node.js 18 or later, git and the GitHub CLI. Then install the reviewer 
    - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files (a rename from code to a skipped type counts as one), or more than 300 changed code lines. Every reviewer checks it in parallel.
    - Skip-class files that ride along with code are left out of what reviewers see, and are listed as omitted.
 5. **Review.** Every finding must name a concrete failure scenario. It also carries a category (`correctness`, `security`, `data-loss`, `concurrency`, `other`), a severity from `0` nit to `3` critical, and a confidence.
-6. **Decide.** A finding blocks when:
-   - its severity is 3 and its confidence is at least 0.5, or
-   - its severity is 2, its confidence is at least 0.75, and its category is not `other`.
+6. **Decide.** A finding blocks when its severity is 3 (critical) and its confidence is at least 0.5. With `SECOND_LOOK_BLOCK_AT=2`, one also blocks when its severity is 2 (important), its confidence is at least 0.75, and its category is not `other`.
 
-   Blocked commands go back to Claude with the findings. Up to five non-blocking findings are passed along as advice.
+   Blocked commands go back to Claude with the findings. Up to five non-blocking findings, the most severe first, are passed along as advice.
 7. **Re-review.** The next attempt is reviewed against the previous findings: reviewers check whether each is fixed, and raise new findings on untouched lines only at severity 3. Retrying an unchanged diff returns the same verdict without a new review or a new round.
 8. **Let through.** The first `SECOND_LOOK_MIN_ROUNDS` rounds on a branch block on any blocking finding. After that, a round blocks only while its blocking findings reach a new low for the same reviewers. When they stop falling, the gate is at its round cap: the command runs, and Claude passes the open findings on to you.
 
@@ -92,7 +90,7 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 |----------|---------|---------|
 | `SECOND_LOOK` | on | `off` disables the gate |
 | `SECOND_LOOK_PROVIDERS` | `claude,agy,codex` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings |
-| `SECOND_LOOK_BLOCK_AT` | `2` | `3` blocks on critical findings only |
+| `SECOND_LOOK_BLOCK_AT` | `3` | `3` blocks on critical findings only, `2` on important ones too |
 | `SECOND_LOOK_MIN_ROUNDS` | `3` | Rounds that always block. Later rounds block only while the findings keep falling |
 | `SECOND_LOOK_TIMEOUT` | `900` | Seconds for the whole review, shared by every reviewer and verifier. Keep it under the hook's 960 s limit |
 | `SECOND_LOOK_STALL` | `180` | Seconds without output before a streaming reviewer (Claude, Antigravity) is stopped as stuck |

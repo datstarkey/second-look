@@ -1,6 +1,6 @@
 # second-look
 
-Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, and of later `git push`es to a branch that has been reviewed, to external reviewer CLIs (Codex, Antigravity and Claude), and blocks the command on serious findings. Commits are not gated. A skill provides the same review on demand. README.md is the user-facing spec; keep it in sync with behaviour and configuration.
+Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, and of later `git push`es to a branch that has been reviewed, to external reviewer CLIs (Codex, Antigravity and Claude), and blocks the command on critical findings (important ones too with `SECOND_LOOK_BLOCK_AT=2`). Commits are not gated. A skill provides the same review on demand. README.md is the user-facing spec; keep it in sync with behaviour and configuration.
 
 ## Layout
 
@@ -59,7 +59,7 @@ Each of these exists because breaking it caused, or would cause, a real failure:
 
 ## Changing the prompt or the rules
 
-- Precision is the design goal. With several reviewers, one false finding from any of them blocks, so a noisy prompt multiplies false blocks across reviewers and rounds. New categories of concern belong at severity 1 unless a concrete failure scenario exists.
+- Precision is the design goal. With several reviewers, one false critical finding from any of them blocks, so a noisy prompt multiplies false blocks across reviewers and rounds. New categories of concern belong at severity 1 unless a concrete failure scenario exists.
 - Bump `version` in `.claude-plugin/plugin.json` whenever the prompt, schema or rules change. The version is part of the cache key, so old cached verdicts stop being served.
 
 ## Testing
