@@ -1,23 +1,34 @@
 // Turns a Bash or PowerShell command line into the gated git action it would perform, if any.
-// A small tokenizer, not a full shell parser: it understands quotes, escapes, separators,
-// heredocs, env-var prefixes and `bash -c` style wrappers, which covers what agents run.
+// A small tokenizer, not a full shell parser: it understands quotes, escapes, separators, heredocs, subshells,
+// command substitutions, env-var prefixes and `bash -c` style wrappers, which covers what agents run.
+import { homedir } from 'node:os'
 import { resolve as resolvePath } from 'node:path'
 
 const PREFIX_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', '!', 'exec', 'nohup', 'command', 'builtin'])
+// Commands that run the rest of their arguments: their flags that take a value, and the operands before the command.
+const TIMEOUT = { values: ['-k', '--kill-after', '-s', '--signal'], operands: 1 }
+const WRAPPERS = { env: { values: ['-u', '--unset', '-C', '--chdir'] }, nice: { values: ['-n', '--adjustment'] }, timeout: TIMEOUT, gtimeout: TIMEOUT }
 const SHELLS = { bash: false, sh: false, zsh: false, dash: false, cmd: false, pwsh: true, powershell: true }
 const ASSIGNMENT = /^[A-Za-z_]\w*=/
 const SEPARATORS = ';|&\n(){}'
 // Stands in for a command that is only a redirection, such as `> file`, which truncates a file.
 const REDIRECT = '>'
 
-function split(line, ps) {
-  const cmds = []
+/**
+ * @returns {{ nodes: object[], end: number }} the commands from `start` to the unquoted `close`, or to the end of the
+ * line. A node is a command `{ argv, subs }`, whose subs are the command substitutions in its arguments, or a
+ * `{ scope }` list that runs in a shell of its own, so a `cd` inside does not outlive it.
+ */
+function split(line, ps, start = 0, close = null) {
+  const nodes = []
   const heredocs = []
   let argv = []
+  let subs = []
   let word = ''
   let inWord = false
   let quoted = false
   let quote = null
+  let ansi = false
   const esc = ps ? '`' : '\\'
   const endWord = () => {
     if (inWord) argv.push(word)
@@ -27,33 +38,67 @@ function split(line, ps) {
   }
   const endCmd = () => {
     endWord()
-    if (argv.length) cmds.push(argv)
+    if (argv.length || subs.length) nodes.push({ argv, subs })
     argv = []
+    subs = []
+  }
+  // The word keeps the substitution's own text, so a computed argument can be told from a literal one.
+  const substitute = (from, open, closer) => {
+    const inner = split(line, ps, from + open, closer)
+    subs.push({ scope: inner.nodes, text: true })
+    word += line.slice(from, inner.end + 1)
+    inWord = true
+    quoted = true
+    return inner.end
   }
 
-  for (let i = 0; i < line.length; i++) {
+  let i = start
+  for (; i < line.length; i++) {
     const c = line[i]
-    if (quote) {
+    const next = line[i + 1]
+    if (c === esc && quote !== "'" && !(ps && quote) && /^\r?\n/.test(line.slice(i + 1, i + 3))) {
+      i += next === '\r' ? 2 : 1
+    } else if (quote !== "'" && c === '$' && next === '(') {
+      i = substitute(i, 2, ')')
+    } else if (quote !== "'" && c === '`' && !ps && close !== '`') {
+      i = substitute(i, 1, '`')
+    } else if (quote) {
       if (c === quote) quote = null
-      else if (quote === '"' && c === esc && (ps || '"\\$`\n'.includes(line[i + 1]))) word += line[++i] ?? ''
+      else if (ansi && c === '\\') word += line[++i] ?? ''
+      else if (quote === '"' && c === esc && (ps || '"\\$`'.includes(next))) word += line[++i] ?? ''
       else word += c
+    } else if (c === close) {
+      break
+    } else if (ps && c === '@' && !inWord && /^["']\r?\n/.test(line.slice(i + 1, i + 4))) {
+      // A PowerShell here-string: data up to a line that starts with its closing quote and `@`.
+      const end = line.indexOf(`\n${next}@`, i + 2)
+      word = line.slice(i + 2, end === -1 ? line.length : end).trim()
+      inWord = true
+      quoted = true
+      i = end === -1 ? line.length : end + 2
     } else if (c === '"' || c === "'") {
       quote = c
+      ansi = !ps && c === "'" && line[i - 1] === '$'
       inWord = true
       quoted = true
     } else if (c === esc && i + 1 < line.length) {
       word += line[++i]
       inWord = true
       quoted = true
-    } else if (!ps && c === '<' && line[i + 1] === '<' && line[i + 2] !== '<') {
-      const m = /^<<-?\s*(['"]?)([\w.-]+)\1/.exec(line.slice(i))
+    } else if (c === '$' && next === '{') {
+      const end = line.indexOf('}', i)
+      word += line.slice(i, end === -1 ? line.length : end + 1)
+      inWord = true
+      i = end === -1 ? line.length : end
+    } else if (!ps && c === '<' && next === '<' && line[i + 2] !== '<') {
+      const m = /^<<-?\s*\\?(['"]?)([\w.-]+)\1/.exec(line.slice(i))
       if (m) {
         heredocs.push(m[2])
         i += m[0].length - 1
       }
     } else if (c === '#' && !inWord) {
       while (i + 1 < line.length && line[i + 1] !== '\n') i++
-    } else if (c === '>' || c === '<' || (c === '&' && line[i + 1] === '>')) {
+    } else if (c === '>' || c === '<' || (c === '&' && next === '>')) {
       // A redirection is not an argument: drop an unquoted fd prefix such as the `2` of `2>&1`, and the target.
       if (!quoted && /^(\d+|\*)$/.test(word)) {
         word = ''
@@ -63,15 +108,12 @@ function split(line, ps) {
       i = skipRedirect(line, i)
     } else if (c === '\n' && heredocs.length) {
       endCmd()
-      // Skip each pending heredoc body: its lines are data, not commands.
-      for (const delim of heredocs.splice(0)) {
-        let end = line.indexOf('\n', i + 1)
-        while (end !== -1 && line.slice(i + 1, end).trim() !== delim) {
-          i = end
-          end = line.indexOf('\n', i + 1)
-        }
-        i = end === -1 ? line.length : end
-      }
+      i = skipHeredocs(line, i, heredocs.splice(0), close)
+    } else if (c === '(' && !ps) {
+      endCmd()
+      const inner = split(line, ps, i + 1, ')')
+      nodes.push({ scope: inner.nodes })
+      i = inner.end
     } else if (SEPARATORS.includes(c)) {
       endCmd()
     } else if (/\s/.test(c)) {
@@ -82,7 +124,22 @@ function split(line, ps) {
     }
   }
   endCmd()
-  return cmds
+  return { nodes, end: i }
+}
+
+/** Index of the last character of the heredoc bodies that start after `i`: their lines are data, not commands. */
+function skipHeredocs(line, i, delims, close) {
+  for (const delim of delims) {
+    for (;;) {
+      const end = line.indexOf('\n', i + 1)
+      const text = line.slice(i + 1, end === -1 ? line.length : end)
+      // Bash also ends a heredoc at the `)` of the substitution around it, as in `EOF)`.
+      if (close && text.trimStart().startsWith(delim + close)) return line.indexOf(close, i + 1) - 1
+      i = end === -1 ? line.length : end
+      if (end === -1 || text.trim() === delim) break
+    }
+  }
+  return i
 }
 
 /** Index of the last character of a redirection and its target: `> out.log`, `2>&1`, `&>> log`, `< in`. */
@@ -104,29 +161,33 @@ function skipRedirect(line, i) {
   return j
 }
 
+const programName = word => word.replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
+
 function normalize(argv) {
   if (argv[0] === REDIRECT && argv.length > 1) argv = argv.slice(1)
   let i = 0
-  while (i < argv.length && (PREFIX_WORDS.has(argv[i]) || ASSIGNMENT.test(argv[i]))) i++
-  if (argv[i] === 'env') {
+  for (;;) {
+    while (i < argv.length && (PREFIX_WORDS.has(argv[i]) || ASSIGNMENT.test(argv[i]))) i++
+    if (i >= argv.length) return null
+    const name = programName(argv[i])
+    if (!Object.hasOwn(WRAPPERS, name)) return [name, ...argv.slice(i + 1)]
+    const { values, operands = 0 } = WRAPPERS[name]
     i++
-    while (i < argv.length && (ASSIGNMENT.test(argv[i]) || argv[i].startsWith('-'))) i++
+    while (argv[i]?.startsWith('-')) i += values.includes(argv[i]) ? 2 : 1
+    i += operands
   }
-  const rest = argv.slice(i)
-  if (!rest.length) return null
-  rest[0] = rest[0].replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
-  return rest
 }
 
-function commands(line, ps, depth = 0) {
-  return split(line, ps).flatMap(raw => {
-    const argv = normalize(raw)
-    if (!argv) return []
-    if (argv[0] in SHELLS && depth < 3) {
-      const k = argv.findIndex((a, n) => n > 0 && /^(-c|-command|\/c)$/i.test(a))
-      if (k > 0 && k + 1 < argv.length) return commands(argv.slice(k + 1).join(' '), SHELLS[argv[0]], depth + 1)
+function commands(nodes, depth = 0) {
+  return nodes.map(node => {
+    if (node.scope) return { ...node, scope: commands(node.scope, depth) }
+    const argv = normalize(node.argv)
+    if (argv && Object.hasOwn(SHELLS, argv[0]) && depth < 3) {
+      const k = argv.findIndex((a, n) => n > 0 && /^(-[a-z]*c|-command|\/c)$/i.test(a))
+      // The script's text still holds its substitutions, so parsing it covers node.subs.
+      if (k > 0 && k + 1 < argv.length) return { scope: commands(split(argv.slice(k + 1).join(' '), SHELLS[argv[0]]).nodes, depth + 1) }
     }
-    return [argv]
+    return { argv, subs: commands(node.subs, depth) }
   })
 }
 
@@ -145,11 +206,18 @@ function gitParts(argv) {
 
 const PUSH_VALUE_OPTS = new Set(['--repo', '--receive-pack', '--exec', '--push-option', '-o'])
 
+// Usual ways to compute the current branch's name, which is the same as pushing HEAD.
+const CURRENT_BRANCH = /(\$\(|`)git (branch --show-current|rev-parse --abbrev-ref HEAD|symbolic-ref --short HEAD)[)`]/g
+const literal = ref => ref?.replace(CURRENT_BRANCH, 'HEAD')
+// Any other variable or substitution: the shell computes the name only when the command runs.
+const isComputed = ref => /[$`]/.test(ref ?? '')
+
 const branchName = ref => ref.replace(/^\+/, '').replace(/^refs\/heads\//, '')
 
 /**
- * @returns {null} when nothing to review; `{ every }` for every branch (`--all`, a `*` refspec); `{ refs }` for several
- * refspecs; else the pushed source ref and, when the refspec names one, the remote branch it updates.
+ * @returns {null} when nothing to review; `{ every }` when it can update any branch (`--all`, a `*` refspec, a name the
+ * shell computes); `{ refs }` for several refspecs; else the pushed source ref and, when the refspec names one, the
+ * remote branch it updates.
  */
 function parsePush(args) {
   const positional = []
@@ -175,9 +243,11 @@ function parsePush(args) {
       i++
       continue
     }
-    const [src, dst] = specs[i].replace(/^\+/, '').split(':')
-    if (src?.includes('*')) every = true
-    else if (src) refs.push({ src, dst: dst && branchName(dst) }) // `:branch` deletes
+    const spec = literal(specs[i].replace(/^\+/, ''))
+    if (spec.startsWith(':') || spec.startsWith('refs/tags/')) continue // `:branch` deletes
+    const [src, dst] = spec.split(':')
+    if (src.includes('*') || isComputed(spec) || (dst === 'HEAD' && src !== 'HEAD')) every = true
+    else if (src) refs.push({ src, dst: dst && dst !== 'HEAD' ? branchName(dst) : undefined })
   }
   if (every) return { every }
   // `git push --tags` with no refspec pushes only tags.
@@ -186,26 +256,41 @@ function parsePush(args) {
   return refs.length ? { head: refs[0].src, dest: refs[0].dst } : null
 }
 
+/** The value of a gh option, which can also be attached (`-Bdev`) or follow other short flags (`-dB dev`). */
 function optionValue(args, long, short) {
-  const i = args.findIndex(a => a === long || a === short || a.startsWith(`${long}=`))
-  if (i === -1) return undefined
-  return args[i].includes('=') ? args[i].split(/=(.*)/s)[1] : args[i + 1]
+  const flag = new RegExp(`^(?:${long}(?:=|$)|-[defw]*${short}=?)(.*)$`, 's')
+  const i = args.findIndex(a => flag.test(a))
+  return i === -1 ? undefined : flag.exec(args[i])[1] || args[i + 1]
+}
+
+/** The arguments of `gh pr create`, or of its alias `new`, else null. gh takes `-R` before either word. */
+function ghCreateArgs(argv) {
+  const skipRepo = i => {
+    while (argv[i]?.startsWith('-')) i += /^(-R|--repo)$/.test(argv[i]) ? 2 : 1
+    return i
+  }
+  const pr = skipRepo(1)
+  const sub = skipRepo(pr + 1)
+  return argv[pr] === 'pr' && /^(create|new)$/.test(argv[sub]) ? argv.slice(sub + 1) : null
 }
 
 const PREP_GIT = new Set(['add', 'status', 'diff', 'log', 'show', 'fetch', 'rev-parse', 'ls-files', 'remote'])
 const CD = new Set(['cd', 'pushd', 'set-location', 'sl', 'chdir'])
 // Conditions such as PowerShell's `if ($?) { ... }`: they change no files.
 const HARMLESS = new Set(['$?', '$lastexitcode', 'true', 'false', 'test', '[', '[['])
+// Inside a command substitution these only produce text, as in `BODY="$(cat <<EOF ...)"`.
+const TEXT = new Set(['cat', 'echo', 'printf', 'date', 'pwd', 'basename', 'dirname', 'head', 'tail', 'grep', 'jq'])
 
 function classify(argv) {
   const [name] = argv
   if (CD.has(name)) return { kind: 'cd', dir: argv.find((a, n) => n > 0 && !a.startsWith('-')) }
   if (HARMLESS.has(name)) return { kind: 'prep' }
-  if (name === 'gh' && argv[1] === 'pr' && argv[2] === 'create') {
-    const args = argv.slice(3)
-    const base = optionValue(args, '--base', '-B')
-    const head = optionValue(args, '--head', '-H')
-    return { kind: 'publish', action: 'open a pull request', base: base && `origin/${base}`, head: head?.includes(':') ? undefined : head }
+  const pr = name === 'gh' && ghCreateArgs(argv)
+  if (pr) {
+    const base = optionValue(pr, '--base', 'B')
+    const head = literal(optionValue(pr, '--head', 'H'))
+    const target = { kind: 'publish', action: 'open a pull request', base: base && `origin/${base}`, head: head === 'HEAD' || head?.includes(':') ? undefined : head }
+    return isComputed(base) || isComputed(head) ? { ...target, computed: true } : target
   }
   if (name !== 'git') return { kind: 'other' }
   const { dir, sub, args } = gitParts(argv)
@@ -216,22 +301,34 @@ function classify(argv) {
   return PREP_GIT.has(sub) ? { kind: 'prep' } : { kind: 'other' }
 }
 
+const expandHome = path => path.replace(/^(~|\$HOME|\$\{HOME\})(?=$|[\\/])/, () => homedir())
+
 /**
  * @returns {null | { targets: object[] }} every push or pull request in the command, in order.
  * A target's `before` is the first earlier step that could change what it publishes, such as a commit.
  */
 export function detect(command, { cwd, ps }) {
-  let dir = cwd
   let before = null
   const targets = []
-  for (const argv of commands(command, ps)) {
-    const c = classify(argv)
-    if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, c.dir) : dir
-    else if (c.kind === 'other') before ??= argv.join(' ')
-    else if (c.kind === 'publish') {
-      const { kind, dir: at, ...rest } = c
-      targets.push({ ...rest, cwd: at ? resolvePath(dir, at) : dir, before })
+  const visit = (nodes, dir, text) => {
+    for (const { argv, subs, scope, ...node } of nodes) {
+      if (scope) {
+        visit(scope, dir, text || node.text)
+        continue
+      }
+      const c = argv ? classify(argv) : { kind: 'prep' }
+      const earlier = before
+      visit(subs, dir, text)
+      if (c.kind === 'cd') dir = c.dir ? resolvePath(dir, expandHome(c.dir)) : dir
+      else if (c.kind === 'other' && !(text && TEXT.has(argv[0]))) before ??= argv.join(' ')
+      else if (c.kind === 'publish') {
+        // What a publish computes for its own arguments is not an earlier step.
+        before = earlier
+        const { kind, dir: at, ...rest } = c
+        targets.push({ ...rest, cwd: at ? resolvePath(dir, expandHome(at)) : dir, before })
+      }
     }
   }
+  visit(commands(split(command, ps).nodes), cwd, false)
   return targets.length ? { targets } : null
 }

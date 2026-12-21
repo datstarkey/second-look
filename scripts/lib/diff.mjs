@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { resolve as resolvePath } from 'node:path'
 
-const FLAGS = ['--no-ext-diff', '--no-textconv', '--no-color']
+// The prefixes are what parseDiff looks for; diff.noprefix and diff.mnemonicPrefix would change them.
+const FLAGS = ['--no-ext-diff', '--no-textconv', '--no-color', '--src-prefix=a/', '--dst-prefix=b/']
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const MAX_INTENT_CHARS = 5_000
 

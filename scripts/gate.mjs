@@ -127,7 +127,9 @@ function plan(target, afterPr) {
     const upstream = upstreamName(root, src)
     return [branchRef(root, src), upstream && branchRef(root, src, upstream), dst && branchRef(root, src, dst)].filter(Boolean)
   }
-  // Several branches at once cannot be reviewed as one diff: refused only when one of them is under review.
+  if (target.computed) return { target, multi: true }
+  // Several branches at once, or one only the shell can name, cannot be reviewed as one diff: refused only when one of
+  // the branches it can update is under review.
   if (target.every || target.refs) {
     const refs = target.every ? allBranches(root).map(n => branchRef(root, n, n)) : target.refs.flatMap(r => names(r.src, r.dst))
     return afterPr || refs.some(savedFor) ? { target, multi: true } : null
@@ -221,8 +223,9 @@ async function main() {
   const [{ target, root, scope, range, tip, diff, updated, asked, capped, previous, multi }] = plans
   if (multi) {
     return deny(
-      'asked Claude to push one branch at a time',
-      'Push one branch per command, for example `git push origin <branch>`, so second-look can review what it lands.',
+      'asked Claude to name one branch',
+      'second-look cannot tell which single branch this updates. Name one branch per command, without variables or `$(...)`, ' +
+        'for example `git push origin <branch>` or `gh pr create --base <branch>`.',
     )
   }
   const { action } = target

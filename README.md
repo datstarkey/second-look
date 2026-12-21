@@ -30,22 +30,22 @@ Requires Node.js 18 or later, git and the GitHub CLI. Then install the reviewer 
 
 ## How the gate works
 
-1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `gh pr create` and `git push`, including through `cd`, `git -C`, env-var prefixes, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes, quoted text and heredoc bodies. `git commit` is never gated.
+1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `gh pr create` (or `gh pr new`) and `git push`, including through `cd`, `git -C`, subshells, `$(…)`, line continuations, env-var prefixes, `env`, `timeout`, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes, quoted text and heredoc bodies. `git commit` is never gated.
 2. **Decide what needs review.**
    - Pull request: the whole branch, against `--base`, the branch's `gh-merge-base`, or the remote default branch, as `gh` picks it.
    - Push: nothing, unless the remote branch it updates (the `dst` of `src:dst`, else the source branch or the branch it tracks) has been through a review, or a `gh pr create` comes before it in the same command. Then only the commits after the newest reviewed one. If those include a merge commit, the whole branch is reviewed again instead, so the merged branch's own changes stay out of the diff. `--delete`, `--dry-run` and `git push --tags` with no branch are never reviewed.
-   - Nothing is reviewed when every commit in the range already has a settled review.
+   - Nothing is reviewed when the tip commit already has a settled review, which covers everything under it.
 3. **Insist on a reviewable command.** Redirections (`2>&1`, `> log`) and `#` comments are ignored. For a pull request, or a push that needs review, the gate asks Claude to split the command when:
    - anything other than `cd`, `git add/status/diff/log/fetch` or another push runs before it (`git commit -m x && git push`), including a bare redirection such as `> file`, because the reviewed diff would not be the one that lands;
    - a second reviewable push or pull request follows in the same command.
 
    It also asks for a split when an earlier step creates the repository, which the gate cannot read yet (`git init`, `git clone`, `git worktree add`), even for a push that may not need review.
 
-   A push that names several refs, uses a `*` refspec, `--all` or `--mirror`, is denied when one of those branches is under review.
+   A push that names several refs, uses a `*` refspec, `--all` or `--mirror`, is denied when one of those branches is under review. So is a push whose branch only the shell can compute (`git push origin "$BRANCH"`) when any branch is, and a pull request with a computed `--base` or `--head`. The usual ways to compute the current branch, such as `$(git branch --show-current)`, are understood.
 4. **Triage**, deterministically and with no model call:
    - **skip:** only styles, docs, assets or lockfiles changed. No review, so a CSS tweak costs nothing. Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) are never skipped.
    - **light:** ordinary code. The first available reviewer, Claude by default, checks it alone. If it fails, the change is reported as not reviewed. If it would block, the next installed reviewer must confirm the findings first. If none can, the findings are passed on as advice and do not block.
-   - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files, or more than 300 changed code lines. Every reviewer checks it in parallel.
+   - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files (a rename from code to a skipped type counts as one), or more than 300 changed code lines. Every reviewer checks it in parallel.
    - Skip-class files that ride along with code are left out of what reviewers see, and are listed as omitted.
 5. **Review.** Every finding must name a concrete failure scenario. It also carries a category (`correctness`, `security`, `data-loss`, `concurrency`, `other`), a severity from `0` nit to `3` critical, and a confidence.
 6. **Decide.** A finding blocks when:
