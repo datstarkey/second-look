@@ -39,6 +39,8 @@ const one = {
   "gh pr create --title \"${T:-\"it's\"}\" --base dev": { ...PR, base: 'origin/dev' },
   "gh pr create --title \"${T:-it's}\" --title ${T/(/_} --base dev": { ...PR, base: 'origin/dev' },
   "git fetch `# \\`it's fine\\` here` && gh pr create": PR,
+  'T="${T:-${U:-it\'s}}" && gh pr create': PR,
+  'gh pr create --assignee "$(git config user.name)" --body "$(git shortlog a..b; git tag)"': PR,
   'GH_TOKEN="$(gh auth token)" gh pr create --assignee "$(gh api user -q .login)"': PR,
   '[ -n "$(command -v gh)" ] && command -v gh && command gh pr create': PR,
   // Redirections
@@ -70,6 +72,8 @@ const one = {
   'gh pr create --base=dev -Hfeat': { ...PR, base: 'origin/dev', head: 'feat' },
   'gh pr create --head "$(git branch --show-current)"': PR,
   'gh pr create --base "$BASE"': { ...PR, base: 'origin/$BASE', computed: true },
+  'gh pr create --title "-Handle errors" -b "--base x" --head feat': { ...PR, head: 'feat' },
+  'gh pr create --base= --title x --base two': { ...PR, base: 'origin/two' },
   // Pushes
   'git push': PUSH,
   'git push -u origin feat 2>&1': { ...PUSH, head: 'feat', dest: undefined },
@@ -83,7 +87,7 @@ const one = {
 for (const [command, want] of Object.entries(one)) test(`detects ${JSON.stringify(command)}`, () => assert.deepEqual(targets(command), [want]))
 
 test('a name only the shell can compute may be any branch', () => {
-  for (const c of ['git push origin {feat,other}', 'git push origin HEAD:refs/heads/feat{,-2}', 'git -C ../b push origin "$(git branch --show-current)"', 'env -C ../b git push origin "$(git branch --show-current)"', 'git push origin "$BRANCH"', 'git push origin ${BRANCH}', 'git push origin HEAD:$BRANCH', 'git push origin "x-$(git branch --show-current)"', 'git push --all'])
+  for (const c of ['git push origin {work:feat,work:backup}', 'git push origin {a:refs/tags/x,b:feat}', 'git push origin {feat,other}', 'git push origin HEAD:refs/heads/feat{,-2}', 'git -C ../b push origin "$(git branch --show-current)"', 'env -C ../b git push origin "$(git branch --show-current)"', 'git push origin "$BRANCH"', 'git push origin ${BRANCH}', 'git push origin HEAD:$BRANCH', 'git push origin "x-$(git branch --show-current)"', 'git push --all'])
     assert.equal(targets(c)[0].every, true, c)
 })
 
@@ -99,6 +103,8 @@ test('an earlier step that can change what lands is reported', () => {
   assert.equal(before("bash -c 'gh pr create' > \"$(git commit -am x)\""), 'git commit -am x')
   assert.equal(before('gh pr create --title "${T:-"it\'s $(git commit -am x)"}"'), 'git commit -am x')
   assert.equal(before('gh pr create --title "`echo \\`git commit -am x\\``"'), 'git commit -am x')
+  assert.equal(before('X="$(git config user.name x)" && gh pr create'), 'git config user.name x')
+  assert.equal(before('X="$(git tag v1)" && gh pr create'), 'git tag v1')
   assert.equal(before('gh pr create --title "$(gh api -X POST x)"'), 'gh api -X POST x')
   assert.equal(before("(cat <<EOF) > body.md\nIt can't fail\nEOF\ngh pr create --body-file body.md"), 'cat')
   assert.equal(before('(git commit -am x) && gh pr create'), 'git commit -am x')
@@ -127,6 +133,9 @@ test('PowerShell', () => {
   assert.deepEqual(targets('git status; if ($?) { git push }', true), [PUSH])
   assert.deepEqual(targets('git log --since "$((Get-Date).AddDays(-1))"; gh pr create', true)[0].base, undefined)
   assert.equal(targets('gh pr create --body @"\nit\'s "$(git commit -qam x)"\n"@ --base dev', true)[0].before, 'git commit -qam x')
+  assert.deepEqual(targets('gh pr create --body "$(Get-Content body.md -Raw)"', true), [PR])
+  assert.deepEqual(targets('$b = @"\nUse `$( and `$(don\'t) \n"@\n gh pr create --body $b --base dev', true).map(t => t.base), ['origin/dev'])
+  assert.deepEqual(targets('gh pr create --body @"\nUse `$(npm test) here\n"@ --base dev', true), [{ ...PR, base: 'origin/dev' }])
   assert.equal(targets('gh pr create --body @"\nit\'s\n"@ --base dev', true)[0].base, 'origin/dev')
   assert.equal(targets("git commit -m @'\ncan't\n'@; gh pr create", true)[0].before, "git commit -m can't")
 })

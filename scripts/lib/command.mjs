@@ -46,6 +46,7 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
     subs = []
     dropWord = false
   }
+  const doubled = () => quote === '"' || (inDouble && !quote)
   // The word keeps the substitution's own text, so a computed argument can be told from a literal one.
   const keep = (from, end, found) => {
     subs.push(...found)
@@ -62,14 +63,14 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
     return keep(from, end, arithmetic ? onlySubs(arithmetic) : [{ scope, text: true, raw }])
   }
   const expand = from => {
-    const { nodes: parts, end } = split(line, ps, from + 2, { close: '}', inDouble: quote === '"' })
+    const { nodes: parts, end } = split(line, ps, from + 2, { close: '}', inDouble: doubled() })
     return keep(from, end, onlySubs(parts))
   }
   // As a shell does: up to the next unescaped backtick, then one level of escapes comes off before it is parsed.
   const backticks = from => {
     let end = from + 1
     while (end < line.length && line[end] !== '`') end += line[end] === '\\' ? 2 : 1
-    const script = line.slice(from + 1, end).replace(quote ? /\\([\\`$"])/g : /\\([\\`$])/g, '$1')
+    const script = line.slice(from + 1, end).replace(doubled() ? /\\([\\`$"])/g : /\\([\\`$])/g, '$1')
     return keep(from, end, [{ scope: split(script, ps).nodes, text: true, raw: line.slice(from, end + 1) }])
   }
 
@@ -102,7 +103,8 @@ function split(line, ps, start = 0, { close = null, heredocs = [], inDouble = fa
       inWord = true
       quoted = true
       for (i += line[i + 2] === '\r' ? 4 : 3; i < end; i++) {
-        if (next === '"' && line.startsWith('$(', i)) i = substitute(i)
+        if (next === '"' && line[i] === esc) word += line[++i] ?? ''
+        else if (next === '"' && line.startsWith('$(', i)) i = substitute(i)
         else word += line[i]
       }
       i = Math.max(i, end + 2)
@@ -232,8 +234,10 @@ const PUSH_VALUE_OPTS = new Set(['--repo', '--receive-pack', '--exec', '--push-o
 // Usual ways to compute the current branch's name, which is the same as pushing HEAD, in the directory they run in.
 const CURRENT_BRANCH = /^(refs\/heads\/)?(\$\(|`)git (branch --show-current|rev-parse --abbrev-ref HEAD|symbolic-ref --short HEAD)[)`]$/
 const literal = (ref, moved) => (moved ? ref : ref?.replace(CURRENT_BRANCH, 'HEAD'))
-// Any other variable or substitution, or a brace expansion such as `{a,b}`, which only the shell turns into names.
-const isComputed = ref => /[$`]|\{[^{}]*(,|\.\.)[^{}]*\}/.test(ref ?? '')
+// Any other variable or substitution: the shell computes the name only when the command runs.
+const isComputed = ref => /[$`]/.test(ref ?? '')
+// `{a,b}` and `{1..3}`, which the shell turns into several arguments.
+const BRACES = /\{[^{}]*(,|\.\.)[^{}]*\}/
 
 const branchName = ref => ref.replace(/^\+/, '').replace(/^refs\/heads\//, '')
 
@@ -268,8 +272,9 @@ function parsePush(args, moved) {
     }
     const parts = specs[i].replace(/^\+/, '').split(':').map(part => literal(part, moved))
     const [src, dst] = parts
-    if (!src || (dst ?? src).startsWith('refs/tags/')) continue // `:branch` deletes
-    if (src.includes('*') || parts.some(isComputed) || (dst === 'HEAD' && src !== 'HEAD')) every = true
+    if (BRACES.test(specs[i])) every = true
+    else if (!src || (dst ?? src).startsWith('refs/tags/')) continue // `:branch` deletes
+    else if (src.includes('*') || parts.some(isComputed) || (dst === 'HEAD' && src !== 'HEAD')) every = true
     else refs.push({ src, dst: dst && dst !== 'HEAD' ? branchName(dst) : undefined })
   }
   if (every) return { every }
@@ -279,11 +284,22 @@ function parsePush(args, moved) {
   return refs.length ? { head: refs[0].src, dest: refs[0].dst } : null
 }
 
-/** The value of a gh option, which can also be attached (`-Bdev`) or follow other short flags (`-dB dev`). */
-function optionValue(args, long, short) {
-  const flag = new RegExp(`^(?:${long}(?:=|$)|-[defw]*${short}=?)(.*)$`, 's')
-  const i = args.findIndex(a => flag.test(a))
-  return i === -1 ? undefined : flag.exec(args[i])[1] || args[i + 1]
+// The options of gh pr create that take a value, with their short forms.
+const GH_VALUE_OPTS = {
+  assignee: 'a', base: 'B', body: 'b', 'body-file': 'F', head: 'H', label: 'l', milestone: 'm', project: 'p', recover: 'recover',
+  repo: 'R', reviewer: 'r', template: 'T', title: 't',
+}
+
+/** Option values by short name. gh also takes them attached (`-Bdev`) or after other short flags (`-dB dev`). */
+function ghOptions(args) {
+  const found = {}
+  for (let i = 0; i < args.length; i++) {
+    const [, long, longValue] = /^--([\w-]+)(?:=(.*))?$/s.exec(args[i]) ?? []
+    const [, short, shortValue] = /^-[defw]*([aBbFHlmpRrTt])=?(.*)$/s.exec(args[i]) ?? []
+    const name = short ?? (Object.hasOwn(GH_VALUE_OPTS, long ?? '') ? GH_VALUE_OPTS[long] : null)
+    if (name) found[name] = (long ? longValue : shortValue || undefined) ?? args[++i]
+  }
+  return found
 }
 
 /** The arguments of `gh pr create`, or of its alias `new`, else null. gh takes `-R` before either word. */
@@ -297,18 +313,23 @@ function ghCreateArgs(argv) {
   return argv[pr] === 'pr' && /^(create|new)$/.test(argv[sub]) ? argv.slice(sub + 1) : null
 }
 
-const PREP_GIT = new Set(['add', 'status', 'diff', 'log', 'show', 'fetch', 'rev-parse', 'ls-files', 'remote', 'describe', 'merge-base', 'rev-list', 'ls-remote'])
+const PREP_GIT = new Set(['add', 'status', 'diff', 'log', 'show', 'fetch', 'rev-parse', 'ls-files', 'remote', 'describe', 'merge-base', 'rev-list', 'ls-remote', 'shortlog', 'for-each-ref', 'cat-file', 'ls-tree', 'name-rev', 'blame'])
 // These write too, but not in the forms that read.
-const readsOnly = (sub, args) =>
-  (sub === 'branch' && args[0] === '--show-current') ||
-  (sub === 'tag' && /^(-l|--(list|points-at|sort|contains|merged))/.test(args[0] ?? '')) ||
-  (sub === 'config' && /^--get/.test(args[0] ?? '')) ||
-  (sub === 'symbolic-ref' && args.filter(a => !a.startsWith('-')).length === 1 && !args.some(a => /^(-d|--delete)$/.test(a)))
+const readsOnly = (sub, args) => {
+  const names = args.filter(a => !a.startsWith('-'))
+  if (sub === 'branch') return args[0] === '--show-current'
+  if (sub === 'symbolic-ref') return names.length === 1 && !args.some(a => /^(-d|--delete)$/.test(a))
+  if (sub === 'tag') return !args.length || /^(-l|--(list|points-at|sort|contains|merged))/.test(args[0])
+  return sub === 'config' && (/^(--get.*|--list|-l|get|list)$/.test(args[0]) || (names.length === 1 && !args.some(a => /^(-e|--(edit|add|unset.*|replace-all|remove-section|rename-section))$/.test(a))))
+}
 const CD = new Set(['cd', 'pushd', 'set-location', 'sl', 'chdir'])
 // Conditions such as PowerShell's `if ($?) { ... }` and `command -v gh`, and block ends: they change no files.
 const HARMLESS = new Set(['$?', '$lastexitcode', 'true', 'false', 'test', '[', '[[', 'command', 'fi', 'done', 'esac'])
 // Inside a command substitution these only produce text, as in `--body "$(cat <<EOF ...)"`.
-const TEXT = new Set('cat echo printf date pwd basename dirname head tail grep rg jq sed awk tr cut sort uniq wc ls seq which uname whoami hostname'.split(' '))
+const TEXT = new Set(
+  ('cat echo printf date pwd basename dirname head tail grep rg jq sed awk tr cut sort uniq wc ls seq which uname whoami hostname ' +
+    'get-content gc get-date get-location get-childitem join-path out-string write-output select-object select-string').split(' '),
+)
 const readsGitHub = ([name, noun, verb, ...args]) =>
   name === 'gh' && (/^(view|list|status|token|diff|checks)$/.test(verb) || (noun === 'api' && ![verb, ...args].some(a => /^(-X|--method|-f|-F|--field|--raw-field|--input)/.test(a))))
 const onlyText = argv => TEXT.has(argv[0]) || readsGitHub(argv)
@@ -320,8 +341,8 @@ function classify(argv, moved) {
   if (HARMLESS.has(name)) return { kind: 'prep' }
   const pr = name === 'gh' && ghCreateArgs(argv)
   if (pr) {
-    const base = optionValue(pr, '--base', 'B')
-    const head = literal(optionValue(pr, '--head', 'H'), moved)
+    const { B: base, H: branch } = ghOptions(pr)
+    const head = literal(branch, moved)
     const target = { kind: 'publish', action: 'open a pull request', base: base && `origin/${base}`, head: head === 'HEAD' || head?.includes(':') ? undefined : head }
     return isComputed(base) || isComputed(head) ? { ...target, computed: true } : target
   }
