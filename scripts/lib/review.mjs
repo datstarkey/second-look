@@ -24,7 +24,7 @@ const INSTRUCTION = 'Review the change supplied on stdin. Reply with only the JS
   'Work alone: do not start subagents. Read only the files the change touches and the code it calls, ' +
   'at most 15 tool calls in all, issuing independent reads together in one turn. Then answer.'
 const env = name => process.env[`SECOND_LOOK_${name}`]
-const BLOCK_AT = Number(env('BLOCK_AT') ?? 2)
+const BLOCK_AT = Number(env('BLOCK_AT') ?? 3)
 // One budget for the whole process, reviewers and verifiers together, so the gate reports before its 960 s hook
 // limit. Set at import, which is when the hook or the skill started.
 const DEADLINE = Date.now() + Number(env('TIMEOUT') ?? 900) * 1000
@@ -308,7 +308,7 @@ export function runReview({ providers, prompt, cwd, progress = () => {} }) {
   return Promise.all(providers.map(p => reviewOne(p, prompt, cwd, progress)))
 }
 
-/** A finding blocks only when it is severe and the reviewer stands behind it. */
+/** A finding blocks only when it is critical, or important too with BLOCK_AT 2, and the reviewer stands behind it. */
 export const isBlocking = f =>
   (f.severity >= 3 && f.confidence >= 0.5) ||
   (BLOCK_AT <= 2 && f.severity === 2 && f.confidence >= 0.75 && f.category !== 'other')

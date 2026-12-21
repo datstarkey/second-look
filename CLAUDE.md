@@ -1,6 +1,6 @@
 # second-look
 
-Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, and of later `git push`es to a branch that has been reviewed, to external reviewer CLIs (Codex, Antigravity and Claude), and blocks the command on serious findings. Commits are not gated. A skill provides the same review on demand. README.md is the user-facing spec; keep it in sync with behaviour and configuration.
+Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, and of later `git push`es to a branch that has been reviewed, to external reviewer CLIs (Codex, Antigravity and Claude), and blocks the command on critical findings (important ones too with `SECOND_LOOK_BLOCK_AT=2`). Commits are not gated. A skill provides the same review on demand. README.md is the user-facing spec; keep it in sync with behaviour and configuration.
 
 ## Layout
 
@@ -8,7 +8,7 @@ Claude Code plugin. A PreToolUse hook sends the branch diff of `gh pr create`, a
 - `hooks/status.tsx`: the mod. It polls the session's `status/` files once a second, shows the newest review still running (else the one that finished last) and shows it as an AbovePrompt band, a `$.ui.status` line (Workbench mirrors it as a pill) and a toast per event: each reviewer's start and end, then the outcome. Its `$.state` contract is `types/index.d.ts`; `tests/status.test.tsx` runs under `claude plugin test .`.
 - `scripts/gate.mjs`: hook orchestration. It runs parse, plan (what needs review), triage, review, verify and decide.
 - `scripts/review.mjs`: CLI behind `skills/review/SKILL.md`. It prints a markdown report.
-- `scripts/lib/command.mjs`: shell tokenizer and command classifier. It returns every push and pull request in the command, each with the first earlier step that could change it, or an error, or null.
+- `scripts/lib/command.mjs`: shell tokenizer and command classifier. It parses subshells and `$(...)` as nested command lists, so a `cd` in one does not leak out and quotes in a substituted heredoc cannot hide a later command. It returns every push and pull request in the command, each with the first earlier step that could change it, or an error, or null.
 - `scripts/lib/diff.mjs`: everything that shells out to git: diff capture per scope, base/head range resolution, per-commit fingerprints and commit messages.
 - `scripts/lib/risk.mjs`: deterministic triage (`skip`, `light` or `full`). It also builds the code-only patch that reviewers see.
 - `scripts/lib/prompt.mjs`: the reviewer prompt.
@@ -41,6 +41,8 @@ Each of these exists because breaking it caused, or would cause, a real failure:
   - The tokenizer drops redirections and `#` comments; otherwise `2>&1` became a pathspec. A command that is only a redirection (`> file`, which truncates the file) is kept as a `>` command, so it counts as an earlier step. An fd prefix is dropped only when unquoted.
   - A push is judged by the remote branch it updates (`dst` of `src:dst`, else the source and its upstream), not only its source, which can be a detached HEAD or another branch. It is gated only once that branch is remembered or follows a `gh pr create` in the same command. Several refs, `*` refspecs and `--all` are denied only when one of them is under review. Tip records are keyed by merge base too. A pull request records only its head branch, never an upstream or its own base: branches made from a shared branch track it, so recording that would gate all of them. Records are written only when the hook does not deny the command, and a failed write is reported in both `systemMessage` and `additionalContext`. It reviews the commits after the newest settled tip, against the pull request's base; after a merge commit it reviews the whole branch three-dot instead, so the merged-in changes stay out. See `plan` in `gate.mjs`.
   - A pass at the round cap (by the owner's choice, not a prompt), a pass by the user's override and a 0.6.2 hand-over are stored as `asked` before the command runs, so it may have failed or been refused. A push is approved once its tip, not on any remote-tracking branch at the time, is on one; a tip is usually pushed before `gh pr create`, so a PR is approved only once `gh pr view <branch>` finds the PR. An unapproved `asked` tip, when unchanged, is re-recorded for the current action and then passed again only if it carries `capped` naming the branch this command updates; otherwise it is asked again, keeping the marker. A one-time override must never become a standing pass. Rounds are keyed by session, repository and the branch the command updates (a push's `dst`, else the source's own name, never its upstream, which branches made from `main` share), so rounds on one branch never count toward another's cap. With newer commits it is never a baseline: the whole branch is reviewed with its findings as `previous`.
+  - A substitution runs before the command it belongs to, so its steps are earlier steps, even in the publish's own arguments (`--title "$(git commit -am x)"`). Commands that only produce text there (`onlyText`, as in `--body "$(cat ...)"`) are exempt. A branch name the shell computes is unknown to the hook: it counts as any branch the clone has, except the usual spellings of the current one (`CURRENT_BRANCH`). Remembered branches the clone no longer has are left out on purpose: records outlive merged branches, so counting them would refuse every `git push origin "v$VERSION"` in a repository that ever had a pull request.
+  - The user's git config must not change the captured diff: `FLAGS` pins the `a/` and `b/` prefixes, because `diff.noprefix` once made every change triage as `skip`. A diff `parseDiff` does not recognise is reviewed whole, never skipped.
   - One target failing to plan must not discard another's deny: a failure counts as a target for the split rule. A failure after an earlier step is itself split, since that step may create the repository (`git worktree add ../wt && cd ../wt && gh pr create` once failed open unreviewed).
 - **Commit identity is exact content:** the parent tree and the commit's tree. `git patch-id` ignores whitespace, so a pass could carry over to a Python change with different indentation. A stored pass keeps its findings and counts only while none of them would block under the current policy.
 - **Every loop ends.** Past `SECOND_LOOK_MIN_ROUNDS`, a round blocks only if its blocking total is below the lowest the same reviewers reached before (`lows`, keyed by the mix of reviewers that answered; a light round counts as the first reviewer's). A mix seen first blocks. Mixing reviewers lets a dropout look like progress, per-reviewer minima drift to 0 as reviewers trade findings, and comparing with the last round alone cycles when reviewers fail in turns. The deny text never names a last round: "round 3 of 3" made the agent quit at round 3.
@@ -57,12 +59,12 @@ Each of these exists because breaking it caused, or would cause, a real failure:
 
 ## Changing the prompt or the rules
 
-- Precision is the design goal. With several reviewers, one false finding from any of them blocks, so a noisy prompt multiplies false blocks across reviewers and rounds. New categories of concern belong at severity 1 unless a concrete failure scenario exists.
+- Precision is the design goal. With several reviewers, one false critical finding from any of them blocks, so a noisy prompt multiplies false blocks across reviewers and rounds. New categories of concern belong at severity 1 unless a concrete failure scenario exists.
 - Bump `version` in `.claude-plugin/plugin.json` whenever the prompt, schema or rules change. The version is part of the cache key, so old cached verdicts stop being served.
 
 ## Testing
 
-`tests/status.test.tsx` covers the status mod; the gate has no test suite yet. To check detection, call `detect()` from `scripts/lib/command.mjs` directly with tricky command lines. For an end-to-end test:
+`tests/status.test.tsx` covers the status mod (`claude plugin test .`). `tests/gate/` covers the gate (`node --test tests/gate/*.test.mjs`): tables for `detect()` and `assessRisk()`, and `gate.test.mjs`, which runs the real hook in a throwaway repository with stub `claude`, `agy` and `gh` programs (`sandbox.mjs`). Add a row or a case there for every gate bug. For an end-to-end test with the real reviewers:
 
 1. Create a throwaway repository with a bare remote, then run `git remote set-head origin main`.
 2. Plant a known bug, such as `=` for `===` in an auth check, or SQL built by concatenation.
@@ -75,4 +77,4 @@ Each of these exists because breaking it caused, or would cause, a real failure:
 
 4. Check the full sequence: `git commit` and the first `git push -u origin HEAD` produce no output; `gh pr create` reviews and records the branch; a planted bug in a new commit blocks the next `git push`, an unchanged retry keeps the same round, a fix passes; `git commit -m x && git push` on the reviewed branch is denied. With `SECOND_LOOK_MIN_ROUNDS=0`, a second round that does not fix anything passes at the round cap.
 
-Run `claude plugin validate .` and `claude plugin test .` before every release.
+Run `node --test tests/gate/*.test.mjs`, `claude plugin validate .` and `claude plugin test .` before every release. `validate` reports type errors in the mod as warnings and still passes; treat them as failures.

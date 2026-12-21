@@ -1,6 +1,6 @@
 # second-look
 
-Adversarial code review for Claude Code. Before Claude opens a pull request with `gh pr create`, other models review the branch and look for defects. Serious findings stop the command and go back to Claude to fix. The fix is then reviewed against those findings. Once a branch has been reviewed, each later `git push` to it is reviewed too, for the commits it adds. Commits, and pushes of a branch that has not been through a pull request review, are never gated.
+Adversarial code review for Claude Code. Before Claude opens a pull request with `gh pr create`, other models review the branch and look for defects. Critical findings stop the command and go back to Claude to fix; lesser ones are passed along as advice. The fix is then reviewed against those findings. Once a branch has been reviewed, each later `git push` to it is reviewed too, for the commits it adds. Commits, and pushes of a branch that has not been through a pull request review, are never gated.
 
 Reviewers: **Claude** (Claude Code's `/code-review` at high effort, headless on Opus in safe mode, so your own CLAUDE.md, plugins and hooks stay out of it), **Antigravity** (Google's `agy` CLI on Gemini 4 Neon at medium, told to work without subagents) and **Codex** (`codex exec` at medium reasoning effort, read-only sandbox). Missing CLIs are skipped.
 
@@ -30,29 +30,27 @@ Requires Node.js 18 or later, git and the GitHub CLI. Then install the reviewer 
 
 ## How the gate works
 
-1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `gh pr create` and `git push`, including through `cd`, `git -C`, env-var prefixes, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes, quoted text and heredoc bodies. `git commit` is never gated.
+1. **Parse.** A `PreToolUse` hook reads every Bash and PowerShell command with a small shell tokenizer. It finds `gh pr create` (or `gh pr new`) and `git push`, including through `cd`, `git -C`, subshells, `$(…)`, line continuations, env-var prefixes, `env`, `timeout`, `bash -c` and PowerShell `if ($?) { … }`. It ignores look-alikes, quoted text and heredoc bodies. `git commit` is never gated.
 2. **Decide what needs review.**
    - Pull request: the whole branch, against `--base`, the branch's `gh-merge-base`, or the remote default branch, as `gh` picks it.
    - Push: nothing, unless the remote branch it updates (the `dst` of `src:dst`, else the source branch or the branch it tracks) has been through a review, or a `gh pr create` comes before it in the same command. Then only the commits after the newest reviewed one. If those include a merge commit, the whole branch is reviewed again instead, so the merged branch's own changes stay out of the diff. `--delete`, `--dry-run` and `git push --tags` with no branch are never reviewed.
-   - Nothing is reviewed when every commit in the range already has a settled review.
+   - Nothing is reviewed when the tip commit already has a settled review, which covers everything under it.
 3. **Insist on a reviewable command.** Redirections (`2>&1`, `> log`) and `#` comments are ignored. For a pull request, or a push that needs review, the gate asks Claude to split the command when:
    - anything other than `cd`, `git add/status/diff/log/fetch` or another push runs before it (`git commit -m x && git push`), including a bare redirection such as `> file`, because the reviewed diff would not be the one that lands;
    - a second reviewable push or pull request follows in the same command.
 
    It also asks for a split when an earlier step creates the repository, which the gate cannot read yet (`git init`, `git clone`, `git worktree add`), even for a push that may not need review.
 
-   A push that names several refs, uses a `*` refspec, `--all` or `--mirror`, is denied when one of those branches is under review.
+   A push that names several refs, uses a `*` refspec, `--all` or `--mirror`, is denied when one of those branches is under review. So is a push whose branch only the shell can compute (`git push origin "$BRANCH"`) when any branch is, and a pull request with a computed `--base` or `--head`. The usual ways to compute the current branch, such as `$(git branch --show-current)`, are understood.
 4. **Triage**, deterministically and with no model call:
    - **skip:** only styles, docs, assets or lockfiles changed. No review, so a CSS tweak costs nothing. Agent instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) are never skipped.
    - **light:** ordinary code. The first available reviewer, Claude by default, checks it alone. If it fails, the change is reported as not reviewed. If it would block, the next installed reviewer must confirm the findings first. If none can, the findings are passed on as advice and do not block.
-   - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files, or more than 300 changed code lines. Every reviewer checks it in parallel.
+   - **full:** sensitive paths (auth, sessions, payments, migrations, SQL, middleware, CI, Docker, shell scripts, YAML, dependency manifests, agent config), sensitive code (`eval`, `innerHTML`, `child_process`, raw SQL deletes, secrets…), deleted non-test files (a rename from code to a skipped type counts as one), or more than 300 changed code lines. Every reviewer checks it in parallel.
    - Skip-class files that ride along with code are left out of what reviewers see, and are listed as omitted.
 5. **Review.** Every finding must name a concrete failure scenario. It also carries a category (`correctness`, `security`, `data-loss`, `concurrency`, `other`), a severity from `0` nit to `3` critical, and a confidence.
-6. **Decide.** A finding blocks when:
-   - its severity is 3 and its confidence is at least 0.5, or
-   - its severity is 2, its confidence is at least 0.75, and its category is not `other`.
+6. **Decide.** A finding blocks when its severity is 3 (critical) and its confidence is at least 0.5. With `SECOND_LOOK_BLOCK_AT=2`, one also blocks when its severity is 2 (important), its confidence is at least 0.75, and its category is not `other`.
 
-   Blocked commands go back to Claude with the findings. Up to five non-blocking findings are passed along as advice.
+   Blocked commands go back to Claude with the findings. Up to five non-blocking findings, the most severe first, are passed along as advice.
 7. **Re-review.** The next attempt is reviewed against the previous findings: reviewers check whether each is fixed, and raise new findings on untouched lines only at severity 3. Retrying an unchanged diff returns the same verdict without a new review or a new round.
 8. **Let through.** The first `SECOND_LOOK_MIN_ROUNDS` rounds on a branch block on any blocking finding. After that, a round blocks only while its blocking findings reach a new low for the same reviewers. When they stop falling, the gate is at its round cap: the command runs, and Claude passes the open findings on to you.
 
@@ -66,7 +64,7 @@ While a review runs, the gate keeps a progress file at `<plugin data>/status/<se
 
 Reviewers can read the repository. Codex runs in a read-only sandbox without network access. Claude runs `/code-review` with Claude Code's normal tools under your own permission settings: `git` commands, file reads and subagents are pre-approved, and MCP tools are denied. Your permission settings decide anything else it tries, so text in a reviewed diff could steer it into running commands those settings allow. Antigravity runs with rules that deny file writes, shell commands and MCP, but it can still use web search, which has no deny rule; Antigravity also saves each conversation, including the diff, under `~/.gemini/antigravity-cli/conversations`.
 
-It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: pushes of a branch before its pull request, push refspecs configured in `remote.<name>.push`, `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
+It reviews code an agent is about to land, and it stops an agent that is acting in good faith. It does not stop one that is trying to get around it. Other paths land code without passing through it: pushes of a branch before its pull request, push refspecs configured in `remote.<name>.push`, a push whose computed branch name matches a reviewed branch that this clone no longer has under that name, locally or as a remote-tracking branch, `npm version`, `gh pr merge`, GitHub MCP tools, commands it cannot parse, and anything you run yourself.
 
 ## Manual review
 
@@ -92,7 +90,7 @@ Set these as environment variables, for example in the `env` block of `~/.claude
 |----------|---------|---------|
 | `SECOND_LOOK` | on | `off` disables the gate |
 | `SECOND_LOOK_PROVIDERS` | `claude,agy,codex` | Reviewer order. The light tier uses the first available reviewer, and the next ones verify its findings |
-| `SECOND_LOOK_BLOCK_AT` | `2` | `3` blocks on critical findings only |
+| `SECOND_LOOK_BLOCK_AT` | `3` | `3` blocks on critical findings only, `2` on important ones too |
 | `SECOND_LOOK_MIN_ROUNDS` | `3` | Rounds that always block. Later rounds block only while the findings keep falling |
 | `SECOND_LOOK_TIMEOUT` | `900` | Seconds for the whole review, shared by every reviewer and verifier. Keep it under the hook's 960 s limit |
 | `SECOND_LOOK_STALL` | `180` | Seconds without output before a streaming reviewer (Claude, Antigravity) is stopped as stuck |
